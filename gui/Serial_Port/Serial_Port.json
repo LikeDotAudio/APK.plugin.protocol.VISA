@@ -1,0 +1,250 @@
+{
+  "Serial_Port_Console": {
+    "type": "OcaBin",
+    "id": "50.100.13.1",
+    "notes": "Serial ports were swept, published under APK.audio/System/Protocols/visa/Device/Serial_Port/, tabled in 0_discovered/1_Lab_Instruments/Serial_Port — and no manifest anywhere declared the family, so every one of them was found and drew nothing.",
+    "geometry": {
+      "anchor": "NSEW"
+    },
+    "behavior": {
+      "overflow_ns": "auto",
+      "overflow_ew": "auto",
+      "fluid_ew": true
+    },
+    "description": {
+      "En": "Serial port — ${model}",
+      "Fr": "Serial port — ${model}",
+      "De": "Serial port — ${model}",
+      "Es": "Serial port — ${model}"
+    },
+    "blocks": {
+      "Identity": {
+        "type": "OcaBlock",
+        "description": {
+          "En": "Port",
+          "Fr": "Port",
+          "De": "Port",
+          "Es": "Port",
+          "show_label": true
+        },
+        "layout_columns": 2,
+        "layout": {
+          "pady": 4,
+          "sticky": "nsew"
+        },
+        "fields": {
+          "port": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Port",
+              "Fr": "Port",
+              "De": "Port",
+              "Es": "Port"
+            },
+            "value_default": "---",
+            "device_state": "port",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "model": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Model",
+              "Fr": "Model",
+              "De": "Model",
+              "Es": "Model"
+            },
+            "value_default": "---",
+            "device_state": "model",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "resource": {
+            "type": "_TextInput",
+            "label": {
+              "En": "VISA resource",
+              "Fr": "VISA resource",
+              "De": "VISA resource",
+              "Es": "VISA resource"
+            },
+            "value_default": "---",
+            "device_state": "resource",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "adapter": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Adapter",
+              "Fr": "Adapter",
+              "De": "Adapter",
+              "Es": "Adapter"
+            },
+            "value_default": "---",
+            "device_state": "adapter",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "usb_serial": {
+            "type": "_TextInput",
+            "label": {
+              "En": "USB serial",
+              "Fr": "USB serial",
+              "De": "USB serial",
+              "Es": "USB serial"
+            },
+            "value_default": "---",
+            "device_state": "usb_serial",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "device_type": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Category",
+              "Fr": "Category",
+              "De": "Category",
+              "Es": "Category"
+            },
+            "value_default": "---",
+            "device_state": "device_type",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          }
+        }
+      },
+      "State": {
+        "type": "OcaBlock",
+        "description": {
+          "En": "State",
+          "Fr": "State",
+          "De": "State",
+          "Es": "State",
+          "show_label": true
+        },
+        "layout_columns": 2,
+        "layout": {
+          "pady": 4,
+          "sticky": "nsew"
+        },
+        "fields": {
+          "port_status": {
+            "type": "_SmartLight",
+            "label": {
+              "En": "Answered",
+              "Fr": "Answered",
+              "De": "Answered",
+              "Es": "Answered"
+            },
+            "value_default": "unknown",
+            "device_state": "status",
+            "notes": "A state, not a string: `status` is the one field here whose value has a colour, and contracts/tokens/state.json is what decides which. Every other field on this panel is a read-only _TextInput because a string is all it is.",
+            "layout": {
+              "width": "100%"
+            }
+          },
+          "last_seen": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Last seen",
+              "Fr": "Last seen",
+              "De": "Last seen",
+              "Es": "Last seen"
+            },
+            "value_default": "---",
+            "device_state": "last_seen",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          }
+        }
+      },
+      "Why_It_Is_Quiet": {
+        "type": "OcaBlock",
+        "description": {
+          "En": "Why it is quiet",
+          "Fr": "Why it is quiet",
+          "De": "Why it is quiet",
+          "Es": "Why it is quiet",
+          "show_label": true
+        },
+        "layout_columns": 1,
+        "layout": {
+          "pady": 4,
+          "sticky": "nsew"
+        },
+        "fields": {
+          "line_state": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Handshake lines",
+              "Fr": "Handshake lines",
+              "De": "Handshake lines",
+              "Es": "Handshake lines"
+            },
+            "value_default": "---",
+            "device_state": "line_state",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "evidence": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Evidence",
+              "Fr": "Evidence",
+              "De": "Evidence",
+              "Es": "Evidence"
+            },
+            "value_default": "---",
+            "device_state": "evidence",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "notes": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Notes",
+              "Fr": "Notes",
+              "De": "Notes",
+              "Es": "Notes"
+            },
+            "value_default": "---",
+            "device_state": "notes",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          }
+        },
+        "notes": "THE REASON THIS FAMILY HAS A PANEL AT ALL. Silence on a serial port is not one fault: nothing attached, an instrument powered down, a wrong baud, and a straight-through cable where a null-modem is needed all look identical from the bus. serial_publish/mod.rs publishes a row for a MUTE port precisely so the handshake lines can tell them apart, and `evidence` is the sentence it wrote. One column, not two — that sentence is a paragraph and a grid cell clips it."
+      }
+    }
+  }
+}

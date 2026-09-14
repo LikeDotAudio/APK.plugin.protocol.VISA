@@ -1,0 +1,202 @@
+{
+  "Unknown_Instrument_Console": {
+    "type": "OcaBin",
+    "id": "50.100.14.1",
+    "notes": "known_devices.rs answers (\"Unknown Instrument\", \"Not in Knowledge Base\") for a model it does not hold, and the sweep publishes the row under Device/Unknown_Instrument/. Nothing declared the family, so an instrument that answered but was not recognised got no console — the one case where a person most needs to look at what it actually said.",
+    "geometry": {
+      "anchor": "NSEW"
+    },
+    "behavior": {
+      "overflow_ns": "auto",
+      "overflow_ew": "auto",
+      "fluid_ew": true
+    },
+    "description": {
+      "En": "Unidentified instrument — ${port}",
+      "Fr": "Unidentified instrument — ${port}",
+      "De": "Unidentified instrument — ${port}",
+      "Es": "Unidentified instrument — ${port}"
+    },
+    "blocks": {
+      "Identity": {
+        "type": "OcaBlock",
+        "description": {
+          "En": "What it says it is",
+          "Fr": "What it says it is",
+          "De": "What it says it is",
+          "Es": "What it says it is",
+          "show_label": true
+        },
+        "layout_columns": 2,
+        "layout": {
+          "pady": 4,
+          "sticky": "nsew"
+        },
+        "fields": {
+          "manufacturer": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Manufacturer",
+              "Fr": "Manufacturer",
+              "De": "Manufacturer",
+              "Es": "Manufacturer"
+            },
+            "value_default": "---",
+            "device_state": "manufacturer",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "model": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Model",
+              "Fr": "Model",
+              "De": "Model",
+              "Es": "Model"
+            },
+            "value_default": "---",
+            "device_state": "model",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "port": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Port",
+              "Fr": "Port",
+              "De": "Port",
+              "Es": "Port"
+            },
+            "value_default": "---",
+            "device_state": "port",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "resource": {
+            "type": "_TextInput",
+            "label": {
+              "En": "VISA resource",
+              "Fr": "VISA resource",
+              "De": "VISA resource",
+              "Es": "VISA resource"
+            },
+            "value_default": "---",
+            "device_state": "resource",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          }
+        }
+      },
+      "State": {
+        "type": "OcaBlock",
+        "description": {
+          "En": "State",
+          "Fr": "State",
+          "De": "State",
+          "Es": "State",
+          "show_label": true
+        },
+        "layout_columns": 2,
+        "layout": {
+          "pady": 4,
+          "sticky": "nsew"
+        },
+        "fields": {
+          "instrument_status": {
+            "type": "_SmartLight",
+            "label": {
+              "En": "Answered",
+              "Fr": "Answered",
+              "De": "Answered",
+              "Es": "Answered"
+            },
+            "value_default": "unknown",
+            "device_state": "status",
+            "notes": "A state, not a string: `status` is the one field here whose value has a colour, and contracts/tokens/state.json is what decides which. Every other field on this panel is a read-only _TextInput because a string is all it is.",
+            "layout": {
+              "width": "100%"
+            }
+          },
+          "last_seen": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Last seen",
+              "Fr": "Last seen",
+              "De": "Last seen",
+              "Es": "Last seen"
+            },
+            "value_default": "---",
+            "device_state": "last_seen",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          }
+        }
+      },
+      "Raw_Reply": {
+        "type": "OcaBlock",
+        "description": {
+          "En": "Raw *IDN? reply",
+          "Fr": "Raw *IDN? reply",
+          "De": "Raw *IDN? reply",
+          "Es": "Raw *IDN? reply",
+          "show_label": true
+        },
+        "layout_columns": 1,
+        "layout": {
+          "pady": 4,
+          "sticky": "nsew"
+        },
+        "fields": {
+          "raw_idn": {
+            "type": "_TextInput",
+            "label": {
+              "En": "*IDN? reply",
+              "Fr": "*IDN? reply",
+              "De": "*IDN? reply",
+              "Es": "*IDN? reply"
+            },
+            "value_default": "---",
+            "device_state": "raw_idn",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          },
+          "notes": {
+            "type": "_TextInput",
+            "label": {
+              "En": "Notes",
+              "Fr": "Notes",
+              "De": "Notes",
+              "Es": "Notes"
+            },
+            "value_default": "---",
+            "device_state": "notes",
+            "read_only": true,
+            "layout": {
+              "width": "100%",
+              "font": 13
+            }
+          }
+        },
+        "notes": "THE ACTIONABLE FIELD, AND THEREFORE THE SUBJECT. This category means something ANSWERED and was not recognised — a different problem from a mute port, with a different fix. The fix is to read the reply and add the model to the knowledge base (Instruments:VISA/<Class>/<Model>/<Model>.gui), which is what moves the device off this tab and onto its own class. A raw IDN string is long and unwrapped; one column, not two."
+      }
+    }
+  }
+}

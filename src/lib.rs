@@ -1,0 +1,47 @@
+// Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
+// MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
+#[cfg(feature = "python")]
+use pyo3::prelude::*;
+
+pub mod known_devices;
+#[cfg(feature = "python")] pub mod connect;
+#[cfg(feature = "python")] pub mod get_idn;
+pub mod scan_for_devices;
+#[cfg(feature = "python")] pub mod reset;
+#[cfg(feature = "python")] pub mod status;
+#[cfg(feature = "python")] pub mod error_check;
+// NOT gated. The PyVISA sessions inside it are; the error-queue reader is
+// plain Rust and `self_test` -- which is never gated -- reads it. PLAN-645.01.
+pub mod pyvisa_wrapper;
+#[cfg(feature = "python")] pub mod mqtt;
+pub mod scanner;
+pub mod mdns_zeroconf;
+pub mod usb_enumerator;
+pub mod serial_hunter;
+pub mod serial_publish;
+#[cfg(feature = "python")] pub mod resource_manager;
+#[cfg(feature = "python")] pub mod proxy;
+
+#[cfg(feature = "python")] use connect::Instrument;
+#[cfg(feature = "python")] use resource_manager::ResourceManager;
+#[cfg(feature = "python")] use proxy::VisaProxy;
+
+#[cfg(feature = "python")]
+#[pymodule]
+// Inline comment: Logic for apkaudio_visa
+fn apkaudio_visa(_py: Python<'_>, m: &Bound<'_, PyModule>) -> PyResult<()> {
+    m.add_class::<ResourceManager>()?;
+    m.add_class::<Instrument>()?;
+    m.add_class::<VisaProxy>()?;
+    m.add_function(wrap_pyfunction!(reset::reset, m)?)?;
+    m.add_function(wrap_pyfunction!(status::status, m)?)?;
+    m.add_function(wrap_pyfunction!(error_check::error_check, m)?)?;
+    m.add_function(wrap_pyfunction!(mqtt::logic_mqtt_listen::start_mqtt_daemon, m)?)?;
+    Ok(())
+}
+
+/// This crate's own self test — what it can prove about itself with nothing
+/// plugged in. Reached from the bus through `outgoing/selftest_run`; see
+/// `apkaudio_contracts::self_test` for the two inputs and the withdrawal the
+/// first of them performs. PLAN-459.01.
+pub mod self_test;

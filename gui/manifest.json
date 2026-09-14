@@ -1,0 +1,14 @@
+{
+  "_note": {
+    "_": "This key is not a family. Keys beginning with _ are notes.",
+    "one_crate_one_gui": "This manifest declares only the families whose panels sit beside it, in this crate's gui/. The orchestrator merges every crate gui/manifest.json with Instruments:VISA/manifest.json into one table keyed by device type, so a family is declared exactly once, in the crate that speaks its protocol.",
+    "why_not_the_bench_manifest": "Instruments:VISA/manifest.json is the thirteen instrument CLASSES, one directory each, and check_instrument_manifest.py asserts that file and that folder name the same set — an entry there with no directory is a PHANTOM and fails. Serial_Port and Unknown_Instrument are not classes: they are what this crate's own sweep publishes when a port is mute (src/serial_publish/mod.rs) or an *IDN? reply is not in the knowledge base (src/known_devices.rs). They are declared beside the code that emits them.",
+    "no_tree_means_the_bench": "Neither entry names a 'tree'. Both came off the VISA sweep, so both belong on the Instruments tab as well as on Device Consoles; a family that names 7_Device_Consoles is one the bench did not find."
+  },
+  "Serial_Port": {
+    "tab": "13_Serial"
+  },
+  "Unknown_Instrument": {
+    "tab": "14_Unknown"
+  }
+}

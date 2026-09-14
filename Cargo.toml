@@ -1,0 +1,29 @@
+[package]
+workspace = "../.."
+name = "apkaudio-visa"
+version = "0.1.0"
+edition.workspace = true
+
+[lib]
+name = "apkaudio_visa"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+# The bus credentials policy (which environment variables carry them), shared
+# with every other agent so that one broker password does not need 21 spellings.
+apkaudio-contracts = { path = "../../contracts/rust" }
+futures = { version = "0.3", optional = true }
+tokio = { version = "1.35", features = ["full"], optional = true }
+pyo3 = { version = "0.21.2", features = ["extension-module"], optional = true }
+mdns-sd = "0.20.0"
+regex = "1.12.4"
+serde = { version = "1.0.228", features = ["derive"] }
+serde_json = "1.0.150"
+rumqttc = "0.25.1"
+# Termios. The ASRL path used to be a bare File open, so baud, parity, stop
+# bits, flow control and DTR were whatever the port was last left at — a serial
+# instrument could not be negotiated with, only guessed at.
+serialport = { version = "4.9.0", default-features = false }
+
+[features]
+python = ["dep:pyo3", "dep:futures", "dep:tokio"]
