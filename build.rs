@@ -22,8 +22,8 @@ use std::path::PathBuf;
 const SUFFIXES: [&str; 4] = [
     "PLUGIN:instruments:VISA/_komand/knownDevices.json",
     "instruments:VISA/_komand/knownDevices.json",
-    "APK:DOCKERS/APK:BareMetal/SRC/PLUGINS/PLUGIN:instruments:VISA/_komand/knownDevices.json",
-    "APK:DOCKERS/APK:BareMetal/SRC/instruments:VISA/_komand/knownDevices.json",
+    "APK:PODS/APK:BareMetal/SRC/PLUGINS/PLUGIN:instruments:VISA/_komand/knownDevices.json",
+    "APK:PODS/APK:BareMetal/SRC/instruments:VISA/_komand/knownDevices.json",
 ];
 
 fn main() {

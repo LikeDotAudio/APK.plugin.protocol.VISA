@@ -32,12 +32,12 @@ fn load_kb() -> HashMap<String, DeviceInfo> {
     // `/app` in the container, and no one chain of `..` is right in all three.
     //
     // Both layouts are tried at every ancestor — a checkout keeps the file under
-    // `APK:DOCKERS/APK:audio:WebPortal/`, the image stages it at the top of the
+    // `APK:PODS/APK:audio:WebPortal/`, the image stages it at the top of the
     // build context. Missing everywhere is not an error here: EMBEDDED_KB is the
     // fallback, and it is always present.
     const ON_DISK: [&str; 2] = [
         "Instruments:VISA/_komand/knownDevices.json",
-        "APK:DOCKERS/APK:BareMetal/SRC/Instruments:VISA/_komand/knownDevices.json",
+        "APK:PODS/APK:BareMetal/SRC/Instruments:VISA/_komand/knownDevices.json",
     ];
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(mut dir) = std::env::current_dir() {

@@ -2,7 +2,7 @@
 # Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 # MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
 """Real VISA tester: list instruments, or open a resource and query *IDN?.
-    V="APK:DOCKERS/APK:BareMetal/SRC/Protocol/Protocol-visa/Test"
+    V="APK:PODS/APK:BareMetal/SRC/Protocol/Protocol-visa/Test"
     python3 "$V/visa_tester.py" list
     python3 "$V/visa_tester.py" idn [--resource RSRC]
 
@@ -29,7 +29,7 @@ import pathlib, sys
 import os
 
 # Locate the shared protocol-test helpers relative to this file rather than an
-# absolute path. This file is APK:DOCKERS/APK:BareMetal/SRC/Protocol/Protocol-visa/Test/,
+# absolute path. This file is APK:PODS/APK:BareMetal/SRC/Protocol/Protocol-visa/Test/,
 # so the repository root is FIVE parents up, and a wrong count does not raise --
 # it builds a path that is simply not there, the import below falls through to
 # the stub, and every ini value is silently defaulted.
@@ -41,7 +41,7 @@ import os
 # the documentation hub -- three things that are not there -- so `config("visa")`
 # returns an empty mapping however it is imported, and a successful import is
 # indistinguishable from the stub below. PLAN-910.02 holds that;
-# APK:DOCKERS/Server:Discovery:NMOS/SRC/nmos_tester.py is the one tester that has
+# APK:PODS/Server:Discovery:NMOS/SRC/nmos_tester.py is the one tester that has
 # already stopped depending on it.
 _REPOSITORY_ROOT = pathlib.Path(__file__).resolve().parents[6]
 sys.path.insert(
