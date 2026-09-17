@@ -19,10 +19,11 @@
 use std::path::PathBuf;
 
 /// Where the knowledge base sits relative to an ancestor directory.
-const SUFFIXES: [&str; 4] = [
+const SUFFIXES: [&str; 5] = [
+    "APK:data:INSTRUMENTS/SRC/_komand/knownDevices.json",
     "PLUGIN:instruments:VISA/_komand/knownDevices.json",
     "instruments:VISA/_komand/knownDevices.json",
-    "APK:PODS/APK:BareMetal/SRC/PLUGINS/PLUGIN:instruments:VISA/_komand/knownDevices.json",
+    "APK:PODS/POD:APK/APK:BareMetal/PLUGINS/PLUGIN:instruments:VISA/_komand/knownDevices.json",
     "APK:PODS/APK:BareMetal/SRC/instruments:VISA/_komand/knownDevices.json",
 ];
 
