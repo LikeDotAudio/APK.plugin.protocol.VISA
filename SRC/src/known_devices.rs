@@ -31,12 +31,14 @@ fn load_kb() -> HashMap<String, DeviceInfo> {
     // relative path: this runs from the crate directory, the repository root and
     // `/app` in the container, and no one chain of `..` is right in all three.
     //
-    // Both layouts are tried at every ancestor — a checkout keeps the file under
-    // `APK:PODS/APK:audio:WebPortal/`, the image stages it at the top of the
-    // build context. Missing everywhere is not an error here: EMBEDDED_KB is the
-    // fallback, and it is always present.
-    const ON_DISK: [&str; 2] = [
+    // Every layout is tried at every ancestor — a checkout keeps the file in its
+    // own stack, `APK:PODS/POD:APK/APK:data:INSTRUMENTS/SRC/` since 2026-09-17,
+    // the image stages it at the top of the build context, and the older
+    // BareMetal spelling is kept. Missing everywhere is not an error here:
+    // EMBEDDED_KB is the fallback, and it is always present.
+    const ON_DISK: [&str; 3] = [
         "Instruments:VISA/_komand/knownDevices.json",
+        "APK:PODS/POD:APK/APK:data:INSTRUMENTS/SRC/_komand/knownDevices.json",
         "APK:PODS/APK:BareMetal/SRC/Instruments:VISA/_komand/knownDevices.json",
     ];
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
