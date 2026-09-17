@@ -136,6 +136,13 @@ pub fn discover_mdns_devices() -> Vec<String> {
     for (service_type, _) in &receivers {
         let _ = mdns.stop_browse(service_type);
     }
+    // SHUT DOWN, NOT DROPPED. A `ServiceDaemon` is a handle to a thread, and
+    // dropping the handle leaves the thread listening to every multicast packet
+    // on the host for the life of the process. This function runs once per VISA
+    // scan, every five minutes, so the orchestrator was measured on 2026-09-17
+    // holding 55 `mDNS_daemon` threads and spending 1.3 % of a core in them
+    // (PLAN-3319.01). The receivers are finished with by here.
+    let _ = mdns.shutdown();
 
     // Hosts probed concurrently, for the same reason the ports within a host
     // are: they are separate machines on separate cables. One television that
