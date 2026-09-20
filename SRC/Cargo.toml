@@ -1,5 +1,5 @@
 [package]
-workspace = "../../APK:plugins:Build/SRC"
+workspace = "../../../APK:discovery/SRC"
 name = "apkaudio-visa"
 version = "0.1.0"
 edition.workspace = true
