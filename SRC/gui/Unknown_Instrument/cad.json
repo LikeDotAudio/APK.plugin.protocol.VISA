@@ -1,0 +1,197 @@
+{
+  "Unknown_Instrument": {
+    "type": "OcaBin",
+    "description": {
+      "En": "The bench as the simulation states it, grouped by category — every box, where its nets leave, and what its card says"
+    },
+    "behavior": {
+      "overflow_ns": "auto"
+    },
+    "blocks": {
+      "Points": {
+        "type": "OcaTable",
+        "description": {
+          "En": "2 point(s) drawn on Unknown_Instrument"
+        },
+        "topic": "APK.audio/Gui/CaptureDrawing/Unknown_Instrument/points",
+        "headers": [
+          "tag",
+          "point",
+          "device",
+          "family",
+          "side",
+          "domain",
+          "signal",
+          "terminal",
+          "x",
+          "y",
+          "status",
+          "topic"
+        ],
+        "data": [
+          {
+            "tag": "P1",
+            "point": "Unknown_Instrument/APK.audio_System_Protocols_visa_Device_Unknown_Instrument_Unknown_Dev0/MAINS_IN",
+            "device": "U17",
+            "family": "Lab Instruments",
+            "side": "input",
+            "domain": "power",
+            "signal": "what the device draws from the wall",
+            "terminal": "MAINS IN",
+            "x": 31.0,
+            "y": 61.3,
+            "status": "offline",
+            "topic": "APK.audio/System/CapturePoints/Unknown_Instrument/APK.audio_System_Protocols_visa_Device_Unknown_Instrument_Unknown_Dev0/MAINS_IN"
+          },
+          {
+            "tag": "P2",
+            "point": "Unknown_Instrument/APK.audio_System_Protocols_visa_Device_Unknown_Instrument_Unknown_Dev0/TCPIP_44.44.44.222_gpib7_11_INSTR",
+            "device": "U17",
+            "family": "Lab Instruments",
+            "side": "connection",
+            "domain": "control",
+            "signal": "SCPI traffic to and from the instrument",
+            "terminal": "TCPIP::44.44.44.222::gpib7,11::INSTR",
+            "x": 86.2,
+            "y": 33.6,
+            "status": "offline",
+            "topic": "APK.audio/System/CapturePoints/Unknown_Instrument/APK.audio_System_Protocols_visa_Device_Unknown_Instrument_Unknown_Dev0/TCPIP_44.44.44.222_gpib7_11_INSTR"
+          }
+        ],
+        "snapshot_at": 1788822895,
+        "refresh": {
+          "source": "/repo/APK:OS/CAD Drawings/1_Lab_Instruments/Unknown_Instrument/Unknown_Instrument.json",
+          "block": "Points"
+        }
+      },
+      "Groups": {
+        "type": "OcaTable",
+        "description": {
+          "En": "Every device on this sheet is in exactly one of these 1 group(s), by category"
+        },
+        "topic": "APK.audio/Gui/CaptureDrawing/Unknown_Instrument/groups",
+        "headers": [
+          "group",
+          "devices",
+          "x",
+          "y",
+          "w",
+          "h"
+        ],
+        "data": [
+          {
+            "group": "Unknown Instrument",
+            "devices": 1,
+            "x": 24.0,
+            "y": 24.0,
+            "w": 106.2,
+            "h": 73.4
+          }
+        ]
+      },
+      "Portals": {
+        "type": "OcaTable",
+        "description": {
+          "En": "0 portal(s) — where a net leaves its group, and the far end it reaches"
+        },
+        "topic": "APK.audio/Gui/CaptureDrawing/Unknown_Instrument/portals",
+        "headers": [
+          "pin",
+          "device",
+          "group",
+          "side",
+          "domain",
+          "kind",
+          "far",
+          "x",
+          "y"
+        ],
+        "data": []
+      },
+      "Panes": {
+        "type": "OcaTable",
+        "description": {
+          "En": "The card drawn inside each box — 0 line(s) of it"
+        },
+        "topic": "APK.audio/Gui/CaptureDrawing/Unknown_Instrument/panes",
+        "headers": [
+          "device",
+          "group",
+          "kind",
+          "key",
+          "value"
+        ],
+        "data": []
+      },
+      "Sheet": {
+        "type": "OcaTable",
+        "description": {
+          "En": "What this drawing is, and what drew it"
+        },
+        "topic": "APK.audio/Gui/CaptureDrawing/Unknown_Instrument/sheet",
+        "headers": [
+          "property",
+          "value"
+        ],
+        "data": [
+          {
+            "property": "drawing",
+            "value": "Unknown_Instrument.dxf"
+          },
+          {
+            "property": "grouped by",
+            "value": "category"
+          },
+          {
+            "property": "units",
+            "value": "mm"
+          },
+          {
+            "property": "width",
+            "value": 154.2
+          },
+          {
+            "property": "height",
+            "value": 151.4
+          },
+          {
+            "property": "devices",
+            "value": 1
+          },
+          {
+            "property": "groups",
+            "value": 1
+          },
+          {
+            "property": "points",
+            "value": 2
+          },
+          {
+            "property": "portals",
+            "value": 0
+          },
+          {
+            "property": "crosspoints closed",
+            "value": "0 of 0"
+          },
+          {
+            "property": "live state",
+            "value": "none drawn — the monitor says what is alive"
+          },
+          {
+            "property": "drawn by",
+            "value": ".apk.scripts/build_schematic_archive.py"
+          },
+          {
+            "property": "drawn from",
+            "value": "APK:PODS/POD:APK_THIN/APK:web:Frontend-Assets/SRC/APK:OS/Simulation"
+          },
+          {
+            "property": "drawn at",
+            "value": "2026-09-07 19:14:55"
+          }
+        ]
+      }
+    }
+  }
+}

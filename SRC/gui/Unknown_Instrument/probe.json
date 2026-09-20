@@ -1,0 +1,110 @@
+{
+  "Unknown_Instrument": {
+    "type": "OcaBin",
+    "description": {
+      "En": "Capture points on the discovered Lab Instruments devices"
+    },
+    "behavior": {
+      "overflow_ns": "auto"
+    },
+    "blocks": {
+      "Sweep": {
+        "type": "OcaBlock",
+        "label": {
+          "active": {
+            "text": {
+              "En": "Discovery Sweep"
+            }
+          }
+        },
+        "fields": {
+          "sweep": {
+            "type": "_GuiSweepStatus",
+            "description": {
+              "En": "Discovery Sweep"
+            },
+            "topic": "APK.audio/System/CapturePoints/Sweep",
+            "endpoint": "/api/discovery/sweep",
+            "layout": {
+              "height": 96,
+              "width": "100%"
+            }
+          }
+        }
+      },
+      "Points": {
+        "type": "OcaTable",
+        "description": {
+          "En": "2 point(s) — before every input, after every output"
+        },
+        "topic": "APK.audio/Gui/CapturePoints/Unknown_Instrument",
+        "headers": [
+          "point",
+          "device",
+          "family",
+          "side",
+          "domain",
+          "signal",
+          "position",
+          "terminal",
+          "status",
+          "verdict",
+          "checked",
+          "last_seen",
+          "topic"
+        ],
+        "snapshot_at": 1788402381,
+        "refresh": {
+          "source": "/repo/APK:FrontEnd/Gui_Frames/6_Capture_Points/1_Lab_Instruments/Unknown_Instrument/Unknown_Instrument.json",
+          "block": "Points"
+        },
+        "poke": {
+          "endpoint": "/api/poke",
+          "stream": "APK.audio/System/CapturePoints/Poke",
+          "address_field": "_address",
+          "mac_field": "_mac"
+        },
+        "data": [
+          {
+            "_row_state": "online",
+            "_address": "44.44.44.222",
+            "_mac": "",
+            "point": "Unknown_Instrument/APK.audio_System_Protocols_visa_Device_Unknown_Instrument_Unknown_Dev0/TCPIP_44.44.44.222_gpib7_11_INSTR",
+            "device": "Unknown",
+            "family": "Lab Instruments",
+            "side": "bus",
+            "domain": "control",
+            "signal": "SCPI traffic to and from the instrument",
+            "position": "at Unknown · TCPIP::44.44.44.222::gpib7,11::INSTR",
+            "terminal": "TCPIP::44.44.44.222::gpib7,11::INSTR",
+            "status": "online",
+            "verdict": "online",
+            "checked": "2026-09-02 22:26:18",
+            "last_seen": "2026-08-29 19:10:16",
+            "topic": "APK.audio/System/CapturePoints/Unknown_Instrument/APK.audio_System_Protocols_visa_Device_Unknown_Instrument_Unknown_Dev0/TCPIP_44.44.44.222_gpib7_11_INSTR",
+            "_rtt_ms": 0.244
+          },
+          {
+            "_row_state": "online",
+            "_address": "44.44.44.222",
+            "_mac": "",
+            "point": "Unknown_Instrument/APK.audio_System_Protocols_visa_Device_Unknown_Instrument_Unknown_Dev0/MAINS_IN",
+            "device": "Unknown",
+            "family": "Lab Instruments",
+            "side": "input",
+            "domain": "power",
+            "signal": "what the device draws from the wall",
+            "position": "before Unknown · MAINS IN",
+            "terminal": "MAINS IN",
+            "status": "online",
+            "verdict": "online",
+            "checked": "2026-09-02 22:26:18",
+            "last_seen": "2026-08-29 19:10:16",
+            "topic": "APK.audio/System/CapturePoints/Unknown_Instrument/APK.audio_System_Protocols_visa_Device_Unknown_Instrument_Unknown_Dev0/MAINS_IN",
+            "_rtt_ms": 0.244
+          }
+        ]
+      }
+    }
+  }
+}

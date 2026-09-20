@@ -1,0 +1,108 @@
+{
+  "Serial_Port": {
+    "type": "OcaBin",
+    "description": {
+      "En": "Capture points on the discovered Lab Instruments devices"
+    },
+    "behavior": {
+      "overflow_ns": "auto"
+    },
+    "blocks": {
+      "Sweep": {
+        "type": "OcaBlock",
+        "label": {
+          "active": {
+            "text": {
+              "En": "Discovery Sweep"
+            }
+          }
+        },
+        "fields": {
+          "sweep": {
+            "type": "_GuiSweepStatus",
+            "description": {
+              "En": "Discovery Sweep"
+            },
+            "topic": "APK.audio/System/CapturePoints/Sweep",
+            "endpoint": "/api/discovery/sweep",
+            "layout": {
+              "height": 96,
+              "width": "100%"
+            }
+          }
+        }
+      },
+      "Points": {
+        "type": "OcaTable",
+        "description": {
+          "En": "2 point(s) — before every input, after every output"
+        },
+        "topic": "APK.audio/Gui/CapturePoints/Serial_Port",
+        "headers": [
+          "point",
+          "device",
+          "family",
+          "side",
+          "domain",
+          "signal",
+          "position",
+          "terminal",
+          "status",
+          "verdict",
+          "checked",
+          "last_seen",
+          "topic"
+        ],
+        "snapshot_at": 1788402381,
+        "refresh": {
+          "source": "/repo/APK:FrontEnd/Gui_Frames/6_Capture_Points/1_Lab_Instruments/Serial_Port/Serial_Port.json",
+          "block": "Points"
+        },
+        "poke": {
+          "endpoint": "/api/poke",
+          "stream": "APK.audio/System/CapturePoints/Poke",
+          "address_field": "_address",
+          "mac_field": "_mac"
+        },
+        "data": [
+          {
+            "_row_state": "offline",
+            "_address": "",
+            "_mac": "",
+            "point": "Serial_Port/APK.audio_System_Protocols_visa_Device_Serial_Port_ttyS0_Dev0/dev_ttyS0",
+            "device": "ttyS0",
+            "family": "Lab Instruments",
+            "side": "bus",
+            "domain": "network",
+            "signal": "network endpoint",
+            "position": "at ttyS0 · /dev/ttyS0",
+            "terminal": "/dev/ttyS0",
+            "status": "offline",
+            "verdict": "bus says offline",
+            "checked": "2026-09-02 22:26:18",
+            "last_seen": "2026-08-30 12:10:10",
+            "topic": "APK.audio/System/CapturePoints/Serial_Port/APK.audio_System_Protocols_visa_Device_Serial_Port_ttyS0_Dev0/dev_ttyS0"
+          },
+          {
+            "_row_state": "offline",
+            "_address": "",
+            "_mac": "",
+            "point": "Serial_Port/APK.audio_System_Protocols_visa_Device_Serial_Port_ttyUSB0_Dev0/dev_ttyUSB0",
+            "device": "ttyUSB0",
+            "family": "Lab Instruments",
+            "side": "bus",
+            "domain": "network",
+            "signal": "network endpoint",
+            "position": "at ttyUSB0 · /dev/ttyUSB0",
+            "terminal": "/dev/ttyUSB0",
+            "status": "offline",
+            "verdict": "bus says offline",
+            "checked": "2026-09-02 22:26:18",
+            "last_seen": "2026-08-30 12:10:10",
+            "topic": "APK.audio/System/CapturePoints/Serial_Port/APK.audio_System_Protocols_visa_Device_Serial_Port_ttyUSB0_Dev0/dev_ttyUSB0"
+          }
+        ]
+      }
+    }
+  }
+}

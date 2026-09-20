@@ -1,0 +1,197 @@
+{
+  "Serial_Port": {
+    "type": "OcaBin",
+    "description": {
+      "En": "The bench as the simulation states it, grouped by category — every box, where its nets leave, and what its card says"
+    },
+    "behavior": {
+      "overflow_ns": "auto"
+    },
+    "blocks": {
+      "Points": {
+        "type": "OcaTable",
+        "description": {
+          "En": "2 point(s) drawn on Serial_Port"
+        },
+        "topic": "APK.audio/Gui/CaptureDrawing/Serial_Port/points",
+        "headers": [
+          "tag",
+          "point",
+          "device",
+          "family",
+          "side",
+          "domain",
+          "signal",
+          "terminal",
+          "x",
+          "y",
+          "status",
+          "topic"
+        ],
+        "data": [
+          {
+            "tag": "P1",
+            "point": "Serial_Port/APK.audio_System_Protocols_visa_Device_Serial_Port_ttyS0_Dev0/dev_ttyS0",
+            "device": "U18",
+            "family": "Lab Instruments",
+            "side": "connection",
+            "domain": "network",
+            "signal": "network endpoint",
+            "terminal": "/dev/ttyS0",
+            "x": 68.0,
+            "y": 33.6,
+            "status": "offline",
+            "topic": "APK.audio/System/CapturePoints/Serial_Port/APK.audio_System_Protocols_visa_Device_Serial_Port_ttyS0_Dev0/dev_ttyS0"
+          },
+          {
+            "tag": "P2",
+            "point": "Serial_Port/APK.audio_System_Protocols_visa_Device_Serial_Port_ttyUSB0_Dev0/dev_ttyUSB0",
+            "device": "U19",
+            "family": "Lab Instruments",
+            "side": "connection",
+            "domain": "network",
+            "signal": "network endpoint",
+            "terminal": "/dev/ttyUSB0",
+            "x": 158.0,
+            "y": 33.6,
+            "status": "offline",
+            "topic": "APK.audio/System/CapturePoints/Serial_Port/APK.audio_System_Protocols_visa_Device_Serial_Port_ttyUSB0_Dev0/dev_ttyUSB0"
+          }
+        ],
+        "snapshot_at": 1788822895,
+        "refresh": {
+          "source": "/repo/APK:OS/CAD Drawings/1_Lab_Instruments/Serial_Port/Serial_Port.json",
+          "block": "Points"
+        }
+      },
+      "Groups": {
+        "type": "OcaTable",
+        "description": {
+          "En": "Every device on this sheet is in exactly one of these 1 group(s), by category"
+        },
+        "topic": "APK.audio/Gui/CaptureDrawing/Serial_Port/groups",
+        "headers": [
+          "group",
+          "devices",
+          "x",
+          "y",
+          "w",
+          "h"
+        ],
+        "data": [
+          {
+            "group": "Serial Port",
+            "devices": 2,
+            "x": 24.0,
+            "y": 24.0,
+            "w": 178.0,
+            "h": 73.4
+          }
+        ]
+      },
+      "Portals": {
+        "type": "OcaTable",
+        "description": {
+          "En": "0 portal(s) — where a net leaves its group, and the far end it reaches"
+        },
+        "topic": "APK.audio/Gui/CaptureDrawing/Serial_Port/portals",
+        "headers": [
+          "pin",
+          "device",
+          "group",
+          "side",
+          "domain",
+          "kind",
+          "far",
+          "x",
+          "y"
+        ],
+        "data": []
+      },
+      "Panes": {
+        "type": "OcaTable",
+        "description": {
+          "En": "The card drawn inside each box — 0 line(s) of it"
+        },
+        "topic": "APK.audio/Gui/CaptureDrawing/Serial_Port/panes",
+        "headers": [
+          "device",
+          "group",
+          "kind",
+          "key",
+          "value"
+        ],
+        "data": []
+      },
+      "Sheet": {
+        "type": "OcaTable",
+        "description": {
+          "En": "What this drawing is, and what drew it"
+        },
+        "topic": "APK.audio/Gui/CaptureDrawing/Serial_Port/sheet",
+        "headers": [
+          "property",
+          "value"
+        ],
+        "data": [
+          {
+            "property": "drawing",
+            "value": "Serial_Port.dxf"
+          },
+          {
+            "property": "grouped by",
+            "value": "category"
+          },
+          {
+            "property": "units",
+            "value": "mm"
+          },
+          {
+            "property": "width",
+            "value": 226.0
+          },
+          {
+            "property": "height",
+            "value": 151.4
+          },
+          {
+            "property": "devices",
+            "value": 2
+          },
+          {
+            "property": "groups",
+            "value": 1
+          },
+          {
+            "property": "points",
+            "value": 2
+          },
+          {
+            "property": "portals",
+            "value": 0
+          },
+          {
+            "property": "crosspoints closed",
+            "value": "0 of 0"
+          },
+          {
+            "property": "live state",
+            "value": "none drawn — the monitor says what is alive"
+          },
+          {
+            "property": "drawn by",
+            "value": ".apk.scripts/build_schematic_archive.py"
+          },
+          {
+            "property": "drawn from",
+            "value": "APK:PODS/POD:APK_THIN/APK:web:Frontend-Assets/SRC/APK:OS/Simulation"
+          },
+          {
+            "property": "drawn at",
+            "value": "2026-09-07 19:14:55"
+          }
+        ]
+      }
+    }
+  }
+}

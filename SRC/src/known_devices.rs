@@ -36,7 +36,9 @@ fn load_kb() -> HashMap<String, DeviceInfo> {
     // the image stages it at the top of the build context, and the older
     // BareMetal spelling is kept. Missing everywhere is not an error here:
     // EMBEDDED_KB is the fallback, and it is always present.
-    const ON_DISK: [&str; 3] = [
+    const ON_DISK: [&str; 5] = [
+        "APK:PODS/POD:APK_THICK/APK:INSTRUMENTS/_komand/knownDevices.json",
+        "APK:INSTRUMENTS/_komand/knownDevices.json",
         "Instruments:VISA/_komand/knownDevices.json",
         "APK:PODS/POD:APK/APK:data:INSTRUMENTS/SRC/_komand/knownDevices.json",
         "APK:PODS/APK:BareMetal/SRC/Instruments:VISA/_komand/knownDevices.json",
