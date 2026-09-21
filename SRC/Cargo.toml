@@ -1,5 +1,5 @@
 [package]
-workspace = "../../../APK:discovery/SRC"
+workspace = "../../../discovery/SRC"
 name = "apkaudio-visa"
 version = "0.1.0"
 edition.workspace = true
@@ -11,7 +11,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # The bus credentials policy (which environment variables carry them), shared
 # with every other agent so that one broker password does not need 21 spellings.
-apkaudio-contracts = { path = "../../../APK:BareMetal/SRC/contracts/rust" }
+apkaudio-contracts = { path = "../../../BareMetal/SRC/contracts/rust" }
 futures = { version = "0.3", optional = true }
 tokio = { version = "1.35", features = ["full"], optional = true }
 pyo3 = { version = "0.21.2", features = ["extension-module"], optional = true }
