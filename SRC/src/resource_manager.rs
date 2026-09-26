@@ -161,20 +161,12 @@ impl ResourceManager {
                     }
                     map.insert("connected".to_string(), serde_json::Value::Number((if is_online { 1 } else { 0 }).into()));
                     
-                    let topic = format!("{}/{}/{}/Dev{}", base_topic.trim_end_matches('/'), cat_str.replace(" ", "_"), model_str.replace(" ", "_"), count);
-                    println!("   📡 Publishing attributes to: {}/*", topic);
-                    
-                    for (k, v) in &map {
-                        let val_str = match v {
-                            serde_json::Value::String(s) => s.clone(),
-                            serde_json::Value::Number(n) => n.to_string(),
-                            _ => v.to_string(),
-                        };
-                        publisher.publish_device_attribute(base_topic, &cat_str, &model_str, *count, k, &val_str);
-                    }
-                    
-                    // Add mapping to DEVICE_MAP for the daemon
-                    let topic_prefix = format!("{}/{}/{}/Dev{}", base_topic.trim_end_matches('/'), cat_str.replace(" ", "_"), model_str.replace(" ", "_"), count);
+                    // ONE retained document at the device node — see crate::device_doc.
+                    let topic_prefix = crate::mqtt::logic_mqtt_publisher::MqttPublisher::device_topic(
+                        base_topic, &cat_str, &model_str, *count);
+                    println!("   📡 Publishing device document to: {}", topic_prefix);
+                    publisher.publish_raw(&topic_prefix, &crate::device_doc::put(&topic_prefix, map.clone()));
+
                     if let Some(res_val) = dict.get_item("resource").ok().flatten() {
                         if let Ok(res_str) = res_val.extract::<String>() {
                             crate::mqtt::logic_mqtt_listen::update_device_map(topic_prefix.clone(), res_str);
@@ -187,7 +179,7 @@ impl ResourceManager {
                     publish_count += 2;
                     
                     *count += 1;
-                    publish_count += map.len();
+                    publish_count += 1;
                 }
             }
         }

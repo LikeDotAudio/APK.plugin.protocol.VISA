@@ -38,12 +38,11 @@ impl MqttPublisher {
         let _ = self.client.publish(topic, QoS::AtLeastOnce, true, payload_json.as_bytes());
     }
     
-    pub fn publish_device_attribute(&self, base_topic: &str, category: &str, model: &str, count: usize, attribute: &str, payload: &str) {
-        let safe_cat = category.replace(" ", "_");
-        let safe_model = model.replace(" ", "_");
-        let topic = format!("{}/{}/{}/Dev{}/{}", base_topic.trim_end_matches('/'), safe_cat, safe_model, count, attribute);
-        
-        let _ = self.client.publish(topic, QoS::AtLeastOnce, true, payload.as_bytes());
+    /// The device node for `(category, model, count)`. Its payload is the
+    /// device's ONE document — see `crate::device_doc`. There is no per-field
+    /// publish any more, on purpose.
+    pub fn device_topic(base_topic: &str, category: &str, model: &str, count: usize) -> String {
+        format!("{}/{}/{}/Dev{}", base_topic.trim_end_matches('/'), category.replace(' ', "_"), model.replace(' ', "_"), count)
     }
     
     pub fn publish_raw(&self, topic: &str, payload: &str) {

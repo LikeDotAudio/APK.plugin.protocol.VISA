@@ -36,10 +36,17 @@ pub fn error_check(
     let status_str = status.unwrap_or_else(|| "Unknown".to_string());
     let error_str = render_error_queue(&errors);
     
-    let publisher = MqttPublisher::new(broker_ip, port);
-    publisher.publish_device_attribute(base_topic, category, model, count, "status_bit", &status_str);
-    publisher.publish_device_attribute(base_topic, category, model, count, "error", &error_str);
-    publisher.flush(2);
+    // Folded into the device's document, which only a process that published
+    // that document can amend; otherwise the answer is returned, not published.
+    let node = MqttPublisher::device_topic(base_topic, category, model, count);
+    if let Some(doc) = crate::device_doc::patch(&node, &[
+        ("status_bit", json!(status_str)),
+        ("error", json!(error_str)),
+    ]) {
+        let publisher = MqttPublisher::new(broker_ip, port);
+        publisher.publish_raw(&node, &doc);
+        publisher.flush(1);
+    }
     
     let payload = json!({
         "status_bit": status_str,

@@ -359,6 +359,31 @@ fn usb_identity_for(name: &str) -> Option<UsbIdentity> {
     None
 }
 
+/// The node to OPEN for a port whose identity is `path` (`/dev/ttyUSB0`).
+///
+/// IN A CONTAINER THE TWO ARE NOT THE SAME FILE. `/sys` is the host's, so sysfs
+/// lists every adapter plugged into the machine — but `/dev` is the container's
+/// own tmpfs, and a USB serial adapter plugged in after `up` (or at all, without
+/// a `devices:` entry that would refuse to start on a box without one) never
+/// gets a node there. The node sees the host's `/dev` bind-mounted somewhere
+/// else and names that directory in `APK_SERIAL_DEV_DIR`; this is where the two
+/// meet. The resource string keeps saying `/dev/…`, because that is the name
+/// the port has on the machine it is plugged into.
+pub fn device_node(path: &str) -> String {
+    node_under(path, std::env::var("APK_SERIAL_DEV_DIR").ok().as_deref())
+}
+
+/// [`device_node`] with the directory passed in, so it can be tested without
+/// touching the process environment.
+fn node_under(path: &str, dev_dir: Option<&str>) -> String {
+    match (dev_dir.map(str::trim), path.strip_prefix("/dev/")) {
+        (Some(dir), Some(name)) if !dir.is_empty() => {
+            format!("{}/{name}", dir.trim_end_matches('/'))
+        }
+        _ => path.to_string(),
+    }
+}
+
 /// Every serial port on this machine that is worth a probe, best first.
 ///
 /// The `ttyS*` rule is the whole reason this function exists. Linux registers
@@ -368,6 +393,11 @@ fn usb_identity_for(name: &str) -> Option<UsbIdentity> {
 pub fn triage_ports() -> Vec<SerialCandidate> {
     let denied = console_ports();
     let mut candidates = Vec::new();
+    // Real ports sysfs can see and this process cannot open. Reported, never
+    // dropped quietly: four online adapters vanished from discovery exactly
+    // this way, the orchestrator's container seeing them in /sys/class/tty and
+    // having no /dev node for any of them, and not one line said so.
+    let mut unreachable: Vec<String> = Vec::new();
 
     let entries = match fs::read_dir("/sys/class/tty") {
         Ok(e) => e,
@@ -379,7 +409,7 @@ pub fn triage_ports() -> Vec<SerialCandidate> {
 
     for entry in entries.flatten() {
         let name = entry.file_name().to_string_lossy().into_owned();
-        let device_node = format!("/dev/{name}");
+        let dev_path = format!("/dev/{name}");
 
         let rank = if name.starts_with("ttyUSB") || name.starts_with("ttyACM") {
             0
@@ -402,16 +432,27 @@ pub fn triage_ports() -> Vec<SerialCandidate> {
         if denied.contains(&name) {
             continue;
         }
-        if !Path::new(&device_node).exists() {
+        if !Path::new(&device_node(&dev_path)).exists() {
+            unreachable.push(name);
             continue;
         }
 
         candidates.push(SerialCandidate {
-            path: device_node,
+            path: dev_path,
             usb: usb_identity_for(&name),
             name,
             rank,
         });
+    }
+
+    if !unreachable.is_empty() {
+        unreachable.sort();
+        eprintln!(
+            "   🛑 [SERIAL] {} real port(s) have no device node here ({}) — in a container, \
+             bind the host /dev and set APK_SERIAL_DEV_DIR, plus device_cgroup_rules for the tty majors",
+            unreachable.len(),
+            unreachable.join(", ")
+        );
     }
 
     candidates.sort_by(|a, b| a.rank.cmp(&b.rank).then_with(|| a.name.cmp(&b.name)));
@@ -429,7 +470,7 @@ pub fn triage_ports() -> Vec<SerialCandidate> {
 /// DTR crossed. Sampling without raising it reports a working instrument as
 /// mute, which is the exact misdiagnosis this function is here to prevent.
 pub fn read_line_state(path: &str) -> Option<LineState> {
-    let mut port = serialport::new(path, 9600)
+    let mut port = serialport::new(device_node(path), 9600)
         .timeout(Duration::from_millis(120))
         .open()
         .ok()?;
@@ -549,13 +590,22 @@ fn rung_timeout(baud: u32, chars: usize) -> Duration {
 /// Returns `Ok(None)` for a clean open that produced no bytes — the ordinary
 /// case on 89 of 90 rungs — and `Err` only when the port could not be opened at
 /// all, which is worth abandoning the whole ladder for.
-fn try_rung(path: &str, settings: LineSettings) -> Result<Option<Idn>, String> {
-    let mut port = serialport::new(path, settings.baud)
+///
+/// `pinned` is a port whose settings the operator declared: it is asked once,
+/// patiently, and never walked through the other dialects — see
+/// [`pinned_settings`] for why a second query is not free.
+fn try_rung(path: &str, settings: LineSettings, pinned: bool) -> Result<Option<Idn>, String> {
+    let timeout = if pinned {
+        Duration::from_millis(1000)
+    } else {
+        rung_timeout(settings.baud, 8)
+    };
+    let mut port = serialport::new(device_node(path), settings.baud)
         .data_bits(settings.bits())
         .parity(settings.parity())
         .stop_bits(settings.stop_bits())
         .flow_control(settings.flow())
-        .timeout(rung_timeout(settings.baud, 8))
+        .timeout(timeout)
         .open()
         .map_err(|e| e.to_string())?;
 
@@ -578,6 +628,9 @@ fn try_rung(path: &str, settings: LineSettings) -> Result<Option<Idn>, String> {
     // because SCPI instruments answer the phase-one query correctly.
     if let Some(idn) = legible(&first) {
         return Ok(Some(idn));
+    }
+    if pinned {
+        return Ok(None);
     }
 
     for (query, terminator, _label) in DIALECTS.iter() {
@@ -640,6 +693,76 @@ fn legible(raw: &[u8]) -> Option<Idn> {
         return None;
     }
     Some(Idn::parse(&clean))
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Declared settings — the ladder's off switch
+// ---------------------------------------------------------------------------
+
+/// Parse `9600 7E2` or `9600 7E2 rtscts` (the shape [`LineSettings::label`]
+/// prints) back into settings. Flow defaults to none.
+pub fn parse_settings(text: &str) -> Option<LineSettings> {
+    let mut words = text.split_whitespace();
+    let baud: u32 = words.next()?.parse().ok()?;
+    let framing: Vec<char> = words.next()?.to_ascii_uppercase().chars().collect();
+    let (bits, parity, stop_bits) = match framing.as_slice() {
+        [b @ ('7' | '8'), p @ ('N' | 'E' | 'O'), s @ ('1' | '2')] => {
+            (*b as u8 - b'0', *p, *s as u8 - b'0')
+        }
+        _ => return None,
+    };
+    let flow = match words.next().map(|w| w.to_ascii_lowercase()) {
+        None => Flow::None,
+        Some(w) if w == "none" => Flow::None,
+        Some(w) if w == "xonxoff" => Flow::XonXoff,
+        Some(w) if w == "rtscts" => Flow::RtsCts,
+        Some(_) => return None,
+    };
+    if words.next().is_some() {
+        return None;
+    }
+    Some(LineSettings { baud, bits, parity, stop_bits, flow })
+}
+
+/// The settings the operator declared for this port, if any.
+///
+/// WHY THIS EXISTS: THE LADDER IS NOT READ-ONLY IN PRACTICE. Every rung sends
+/// `*IDN?`, and at a wrong baud or parity the instrument does not receive
+/// `*IDN?` — it receives garbage, and a meter treats garbage as a command it
+/// could not parse. Four bench meters on PL2303 adapters sat beeping error
+/// after error until they were switched off (2026-09-26). A declared port is
+/// asked once, at its settings, with the one query; the ladder never runs on it.
+///
+/// `APK_SERIAL_SETTINGS` is a comma-separated list of `key=settings`, where the
+/// key is a bare tty name (`ttyUSB0`), a USB adapter serial (`EGCQb2A8J14` —
+/// follows the meter to whatever port it is replugged into) or `*`. The most
+/// specific key wins: adapter serial, then tty name, then `*`.
+pub fn pinned_settings(name: &str, usb: Option<&UsbIdentity>) -> Option<LineSettings> {
+    let spec = std::env::var("APK_SERIAL_SETTINGS").ok()?;
+    pinned_from(&spec, name, usb.map(|u| u.serial.as_str()).unwrap_or(""))
+}
+
+/// [`pinned_settings`] with the spec passed in, testable without the environment.
+fn pinned_from(spec: &str, name: &str, usb_serial: &str) -> Option<LineSettings> {
+    let mut by_serial = None;
+    let mut by_name = None;
+    let mut by_default = None;
+    for entry in spec.split(',') {
+        let Some((key, value)) = entry.split_once('=') else { continue };
+        let key = key.trim().trim_start_matches("/dev/");
+        let Some(settings) = parse_settings(value) else {
+            eprintln!("   🛑 [SERIAL] APK_SERIAL_SETTINGS: cannot read `{}` — ignored", entry.trim());
+            continue;
+        };
+        if !usb_serial.is_empty() && key == usb_serial {
+            by_serial = Some(settings);
+        } else if key == name {
+            by_name = Some(settings);
+        } else if key == "*" {
+            by_default = Some(settings);
+        }
+    }
+    by_serial.or(by_name).or(by_default)
 }
 
 // ---------------------------------------------------------------------------
@@ -706,118 +829,7 @@ pub fn hunt() -> Vec<SerialFinding> {
     let mut findings = Vec::new();
 
     for candidate in candidates {
-        let resource = format!("ASRL{}::INSTR", candidate.path);
-        let line = read_line_state(&candidate.path).unwrap_or_default();
-
-        let cache_key = candidate.usb.as_ref().and_then(|u| u.cache_key());
-        let preferred = cache_key.as_ref().and_then(|k| cache.get(k).copied());
-        if let Some(p) = preferred {
-            println!(
-                "   ↩️  [SERIAL] {} — trying last-known-good {} first",
-                candidate.name,
-                p.label()
-            );
-        }
-
-        let rungs = ladder(preferred, line);
-        let mut tried = 0usize;
-        let mut found: Option<(LineSettings, Idn)> = None;
-        let mut denied: Option<String> = None;
-
-        for rung in rungs {
-            tried += 1;
-            match try_rung(&candidate.path, rung) {
-                Ok(Some(idn)) => {
-                    found = Some((rung, idn));
-                    break;
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    denied = Some(e);
-                    break;
-                }
-            }
-        }
-
-        let finding = match (found, denied) {
-            (Some((settings, idn)), _) => {
-                println!(
-                    "   ✅ [SERIAL] {} — {} at {} ({} rung(s))",
-                    candidate.name,
-                    idn.raw,
-                    settings.label(),
-                    tried
-                );
-                if let Some(key) = cache_key {
-                    if cache.get(&key) != Some(&settings) {
-                        cache.insert(key, settings);
-                        cache_dirty = true;
-                    }
-                }
-                SerialFinding {
-                    evidence: format!(
-                        "identified at {} after {tried} rung(s); {}",
-                        settings.label(),
-                        line.summary()
-                    ),
-                    resource,
-                    path: candidate.path.clone(),
-                    usb: candidate.usb.clone(),
-                    line,
-                    settings: Some(settings),
-                    idn: Some(idn),
-                    status: Status::Identified,
-                    rungs_tried: tried,
-                }
-            }
-            (None, Some(err)) => {
-                println!(
-                    "   🚫 [SERIAL] {} — cannot open ({err}); another process is probably holding it",
-                    candidate.name
-                );
-                SerialFinding {
-                    evidence: format!("port could not be opened: {err}"),
-                    resource,
-                    path: candidate.path.clone(),
-                    usb: candidate.usb.clone(),
-                    line,
-                    settings: None,
-                    idn: None,
-                    status: Status::Denied,
-                    rungs_tried: tried,
-                }
-            }
-            (None, None) => {
-                // The two mute cases are different problems and the operator
-                // cannot tell them apart from a row that just says "not found".
-                let diagnosis = if line.any_asserted() {
-                    "far end is powered and driving the handshake lines, but answered no dialect \
-                     on any rung — check the instrument's interface is set to RS-232 rather than \
-                     GPIB, and that its flow control matches the cable"
-                } else {
-                    "no handshake lines asserted — nothing attached, instrument powered down, or a \
-                     straight-through cable where a null-modem is needed"
-                };
-                println!(
-                    "   ⚠️  [SERIAL] {} — mute after {tried} rung(s). {}",
-                    candidate.name,
-                    line.summary()
-                );
-                SerialFinding {
-                    evidence: format!("{tried} rung(s) tried, {}; {diagnosis}", line.summary()),
-                    resource,
-                    path: candidate.path.clone(),
-                    usb: candidate.usb.clone(),
-                    line,
-                    settings: None,
-                    idn: None,
-                    status: Status::Mute,
-                    rungs_tried: tried,
-                }
-            }
-        };
-
-        findings.push(finding);
+        findings.push(probe_candidate(&candidate, &mut cache, &mut cache_dirty, true));
     }
 
     if cache_dirty {
@@ -825,6 +837,170 @@ pub fn hunt() -> Vec<SerialFinding> {
     }
 
     findings
+}
+
+/// Everything one port is asked, and the one finding it produces.
+///
+/// `ladder_allowed` is false for a single-port refresh: that port is asked at
+/// its declared or last-known-good settings or not at all, because the ladder
+/// is how four meters ended up beeping (see `pinned_settings`), and a button
+/// press must never be what starts it.
+fn probe_candidate(
+    candidate: &SerialCandidate,
+    cache: &mut std::collections::HashMap<String, LineSettings>,
+    cache_dirty: &mut bool,
+    ladder_allowed: bool,
+) -> SerialFinding {
+    let resource = format!("ASRL{}::INSTR", candidate.path);
+    let line = read_line_state(&candidate.path).unwrap_or_default();
+
+    let cache_key = candidate.usb.as_ref().and_then(|u| u.cache_key());
+    let preferred = cache_key.as_ref().and_then(|k| cache.get(k).copied());
+    if let Some(p) = preferred {
+        println!(
+            "   ↩️  [SERIAL] {} — trying last-known-good {} first",
+            candidate.name,
+            p.label()
+        );
+    }
+
+    // A declared port gets one rung and no ladder — see `pinned_settings`.
+    let pinned = pinned_settings(&candidate.name, candidate.usb.as_ref());
+    let rungs = match (pinned, preferred) {
+        (Some(p), _) => vec![p],
+        (None, Some(p)) if !ladder_allowed => vec![p],
+        (None, None) if !ladder_allowed => {
+            println!(
+                "   ⏭️  [SERIAL] {} — no declared or last-known-good settings; a refresh does not walk the ladder",
+                candidate.name
+            );
+            return SerialFinding {
+                evidence: "not asked: no declared (APK_SERIAL_SETTINGS) or last-known-good settings, \
+                           and a single-port refresh never walks the baud/framing ladder"
+                    .to_string(),
+                resource,
+                path: candidate.path.clone(),
+                usb: candidate.usb.clone(),
+                line,
+                settings: None,
+                idn: None,
+                status: Status::Skipped,
+                rungs_tried: 0,
+            };
+        }
+        (None, _) => ladder(preferred, line),
+    };
+    let mut tried = 0usize;
+    let mut found: Option<(LineSettings, Idn)> = None;
+    let mut denied: Option<String> = None;
+
+    for rung in rungs {
+        tried += 1;
+        match try_rung(&candidate.path, rung, pinned.is_some()) {
+            Ok(Some(idn)) => {
+                found = Some((rung, idn));
+                break;
+            }
+            Ok(None) => {}
+            Err(e) => {
+                denied = Some(e);
+                break;
+            }
+        }
+    }
+
+    match (found, denied) {
+        (Some((settings, idn)), _) => {
+            println!(
+                "   ✅ [SERIAL] {} — {} at {} ({} rung(s))",
+                candidate.name,
+                idn.raw,
+                settings.label(),
+                tried
+            );
+            if let Some(key) = cache_key {
+                if cache.get(&key) != Some(&settings) {
+                    cache.insert(key, settings);
+                    *cache_dirty = true;
+                }
+            }
+            SerialFinding {
+                evidence: format!(
+                    "identified at {} after {tried} rung(s); {}",
+                    settings.label(),
+                    line.summary()
+                ),
+                resource,
+                path: candidate.path.clone(),
+                usb: candidate.usb.clone(),
+                line,
+                settings: Some(settings),
+                idn: Some(idn),
+                status: Status::Identified,
+                rungs_tried: tried,
+            }
+        }
+        (None, Some(err)) => {
+            println!(
+                "   🚫 [SERIAL] {} — cannot open ({err}); another process is probably holding it",
+                candidate.name
+            );
+            SerialFinding {
+                evidence: format!("port could not be opened: {err}"),
+                resource,
+                path: candidate.path.clone(),
+                usb: candidate.usb.clone(),
+                line,
+                settings: None,
+                idn: None,
+                status: Status::Denied,
+                rungs_tried: tried,
+            }
+        }
+        (None, None) => {
+            // The two mute cases are different problems and the operator
+            // cannot tell them apart from a row that just says "not found".
+            let diagnosis = if line.any_asserted() {
+                "far end is powered and driving the handshake lines, but answered no dialect \
+                 on any rung — check the instrument's interface is set to RS-232 rather than \
+                 GPIB, and that its flow control matches the cable"
+            } else {
+                "no handshake lines asserted — nothing attached, instrument powered down, or a \
+                 straight-through cable where a null-modem is needed"
+            };
+            println!(
+                "   ⚠️  [SERIAL] {} — mute after {tried} rung(s). {}",
+                candidate.name,
+                line.summary()
+            );
+            SerialFinding {
+                evidence: format!("{tried} rung(s) tried, {}; {diagnosis}", line.summary()),
+                resource,
+                path: candidate.path.clone(),
+                usb: candidate.usb.clone(),
+                line,
+                settings: None,
+                idn: None,
+                status: Status::Mute,
+                rungs_tried: tried,
+            }
+        }
+    }
+}
+
+/// Ask ONE port again, now — the Discovered VISA tab's refresh.
+///
+/// `None` when `path` is not a port triage would probe (gone, a phantom UART,
+/// the console, denylisted). Never walks the ladder: see `probe_candidate`.
+pub fn hunt_port(path: &str) -> Option<SerialFinding> {
+    let candidate = triage_ports().into_iter().find(|c| c.path == path)?;
+    let mut cache = load_cache();
+    let mut cache_dirty = false;
+    let finding = probe_candidate(&candidate, &mut cache, &mut cache_dirty, false);
+    if cache_dirty {
+        save_cache(&cache);
+    }
+    Some(finding)
 }
 
 /// Resource strings only — the shape the existing enumerator contract promises.
@@ -845,9 +1021,16 @@ mod tests;
 /// Exists so `open_resource` does not have to re-run the ladder every time
 /// somebody sends a command. Discovery negotiates once and writes it down; the
 /// connect path reads it back.
+///
+/// Declared settings ([`pinned_settings`]) outrank the cache: the operator's
+/// word is not something a scan gets to overrule.
 pub fn cached_settings_for_path(path: &str) -> Option<LineSettings> {
     let name = path.trim_start_matches("/dev/");
-    let key = usb_identity_for(name)?.cache_key()?;
+    let usb = usb_identity_for(name);
+    if let Some(p) = pinned_settings(name, usb.as_ref()) {
+        return Some(p);
+    }
+    let key = usb?.cache_key()?;
     load_cache().get(&key).copied()
 }
 
@@ -877,7 +1060,7 @@ pub fn open_port(
     settings: LineSettings,
     timeout: Duration,
 ) -> Result<Box<dyn serialport::SerialPort>, String> {
-    let mut port = serialport::new(path, settings.baud)
+    let mut port = serialport::new(device_node(path), settings.baud)
         .data_bits(settings.bits())
         .parity(settings.parity())
         .stop_bits(settings.stop_bits())

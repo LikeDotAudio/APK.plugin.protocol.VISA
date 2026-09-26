@@ -98,25 +98,20 @@ fn device_indices_advance_through_the_shared_counter() {
 }
 
 #[test]
-fn every_published_key_is_wiped_between_scans() {
-    // A key published but absent from DEVICE_TOPIC_KEYS survives the per-scan
-    // clear as a ghost, which is the exact defect the cleanup exists to stop.
-    // Kept in step by hand because the constant lives in the orchestrator.
-    const WIPED: [&str; 21] = [
-        "manufacturer", "model", "serial", "firmware", "raw_idn", "resource",
-        "status", "device_type", "notes", "last_online", "online_since",
-        "connected", "Write", "Read", "reachable", "port", "adapter",
-        "usb_serial", "line_state", "line_settings", "evidence",
-    ];
-    let idn = Idn::parse("HEWLETT-PACKARD,34401A,MY531,11-5-3");
-    let mut f = finding(Status::Identified, Some(idn));
-    f.settings = Some(LineSettings {
-        baud: 9600, bits: 8, parity: 'N', stop_bits: 1, flow: Flow::None,
-    });
+fn a_row_is_one_document_and_a_mute_port_claims_no_presence() {
+    // The row goes on the bus as ONE document (crate::device_doc), so wiping
+    // the node is the whole wipe. What still matters is that the empty
+    // `last_online` / `online_since` of a port that never answered are ABSENT
+    // from that document rather than present-and-blank.
     let mut counts = HashMap::new();
-    for row in rows_for(vec![f, finding(Status::Mute, None)], &mut counts, 0) {
-        for (key, _) in &row.fields {
-            assert!(WIPED.contains(key), "{key} is published but never wiped");
-        }
-    }
+    let rows = rows_for(vec![finding(Status::Mute, None)], &mut counts, 0);
+    let row = &rows[0];
+    let payload = crate::device_doc::put(
+        &row.topic_prefix,
+        crate::device_doc::from_pairs(row.fields.iter().map(|(k, v)| (*k, v.clone()))),
+    );
+    let doc = crate::device_doc::parse(payload.as_bytes()).unwrap();
+    assert!(doc.contains_key("port"));
+    assert!(!doc.contains_key("last_online"));
+    assert!(!doc.contains_key("online_since"));
 }

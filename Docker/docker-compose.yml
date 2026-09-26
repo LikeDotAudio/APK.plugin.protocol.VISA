@@ -1,0 +1,84 @@
+# plugin:VISA — the VISA instrument agent (`apk-visa`), one container.
+#     COMPOSE_PROFILES=instruments docker compose -f 'PODS/POD:THICK/plugin/plugin:VISA/Docker/docker-compose.yml' up -d --build
+# Normally started with the other plugins, by node role (see discovery):
+#     COMPOSE_PROFILES=instruments,control docker compose -f 'PODS/POD:THICK/discovery/Docker/docker-compose.yml' up -d
+#
+# WAS THE ORCHESTRATOR'S VISA STACK (PLAN-3316.01 step 6.6): the subnet scan and
+# `*IDN?` attribution, the one-instrument-per-tick heartbeat, the Write daemon
+# that runs SCPI on real hardware, and the Rescan/Clear triggers. It publishes
+# the topics it published there; the orchestrator's panel builder redraws the
+# Discovered tab on each live `…/visa/Scan/State` this announces.
+# ⚠️ PUBLISHING TO ITS Write TOPICS EXECUTES SCPI ON REAL HARDWARE. The broker's
+#    loopback-or-authenticated rule is what stands between the LAN and that.
+#
+# THE PYTHON IMAGE: `apk-visa` is a Rust binary, but its probe and its write are
+# `python3 -c` programs over pyvisa, exactly as they were on the node.
+# HOST NETWORKING: VXI-11 to LAN instruments and E5810 gateways, and the mDNS
+# half of the scan. No capability: TCP and unicast only, and the scan never
+# opens a raw socket (a portmapper knock wedged the gateways — see visa.rs).
+
+name: apk-audio
+
+services:
+  visa:
+    extends:
+      file: "../../../discovery/Docker/plugin-base.yml"
+      service: plugin-host
+    build:
+      target: plugins-python
+    image: apk-plugins-python:local
+    container_name: Plugin-VISA
+    command: ["apk-visa"]
+    profiles: [instruments]
+    # dialout: the group that owns /dev/tty{S,USB,ACM}* on a stock host.
+    group_add:
+      - "${APKAUDIO_DIALOUT_GID:-20}"
+    # SERIAL VISA — serial_hunter probes ASRL instruments. Moved here from the
+    # node with the agent. NOT `devices:`: a `devices:` entry names one node that
+    # must exist at `up`, so a box without that adapter refuses to start, and an
+    # adapter plugged in afterwards never appears. The host /dev is bound at
+    # /host-dev instead (APK_SERIAL_DEV_DIR), which follows hot-plug, and these
+    # rules are what let the agent open the nodes it finds there.
+    #   188 ttyUSB (usb-serial) · 166 ttyACM (cdc_acm) · 4:64–67 ttyS0–3
+    # ⚠️ NOT `c 4:* rwm`: minors 0–63 of major 4 are the host's virtual consoles.
+    device_cgroup_rules:
+      - "c 188:* rwm"
+      - "c 166:* rwm"
+      - "c 4:64 rwm"
+      - "c 4:65 rwm"
+      - "c 4:66 rwm"
+      - "c 4:67 rwm"
+    volumes:
+      # Read-only is enough — a char device opens read-write on a ro mount.
+      - type: bind
+        source: /dev
+        target: /host-dev
+        read_only: true
+        bind:
+          propagation: rprivate
+    environment:
+      APK_SERIAL_DEV_DIR: /host-dev
+      # DECLARED LINE SETTINGS — `key=baud framing [flow]`, comma-separated; key
+      # is a tty name, a USB adapter serial, or `*`. A declared port is asked
+      # `*IDN?` ONCE per pass at exactly these settings; the baud/framing ladder
+      # never runs on it.
+      # ⚠️ The ladder sends *IDN? at every wrong baud/framing, and a meter reads
+      #    each garbled line as a command error — four PL2303-attached meters
+      #    beeped continuously until they were switched off (2026-09-26). With
+      #    `*` declared, no port on this bench is ever laddered.
+      # 7E2, not 7E1: a receiver set for one stop bit accepts two, and the
+      # HP 34401A family transmits two.
+      APK_SERIAL_SETTINGS: ${APK_SERIAL_SETTINGS:-*=9600 7E2}
+      # Bare tty names the hunter must never write to (comma-separated).
+      APK_SERIAL_DENYLIST: ${APK_SERIAL_DENYLIST:-}
+      # Skip the first sweep and come up on what the bus already holds.
+      APK_VISA_NO_SCAN: ${APK_VISA_NO_SCAN:-}
+      APKAUDIO_VISA_SCAN_INTERVAL_SECS: ${APKAUDIO_VISA_SCAN_INTERVAL_SECS:-30}
+
+volumes:
+  # LOGGER STORAGE — owned by DATABSE:volume:Log STORAGE, which is up first.
+  apk-audio-logs:
+    name: apk-audio-logs
+    external: true
+  mac-lookup-cache:
+    name: apk-audio-mac-lookup-cache

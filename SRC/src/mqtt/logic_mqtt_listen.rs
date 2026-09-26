@@ -89,11 +89,20 @@ fn publish_reachable(client: &Client, topic_prefix: &str, now: u64) {
         }
         map.insert(topic_prefix.to_string(), now);
     }
-    let _ = client.publish(format!("{}/last_online", topic_prefix), QoS::AtLeastOnce, true,
-                           apkaudio_contracts::presence::ONLINE_NOW.as_bytes());
-    let _ = client.publish(format!("{}/online_since", topic_prefix), QoS::AtLeastOnce, true,
-                           now.to_string().as_bytes());
-    let _ = client.publish(format!("{}/reachable", topic_prefix), QoS::AtLeastOnce, true, "1".as_bytes());
+    publish_patch(client, topic_prefix, &[
+        ("last_online", serde_json::json!(apkaudio_contracts::presence::ONLINE_NOW)),
+        ("online_since", serde_json::json!(now)),
+        ("reachable", serde_json::json!(1)),
+        ("connected", serde_json::json!(1)),
+    ]);
+}
+
+/// Amend the device's ONE document and republish it whole — see
+/// `crate::device_doc`. Says nothing when nothing changed.
+fn publish_patch(client: &Client, topic_prefix: &str, fields: &[(&str, serde_json::Value)]) {
+    if let Some(doc) = crate::device_doc::patch(topic_prefix, fields) {
+        let _ = client.publish(topic_prefix, QoS::AtLeastOnce, true, doc.into_bytes());
+    }
 }
 
 /// One check-in with one instrument. Returns whether it answered.
@@ -124,8 +133,10 @@ fn check_in(client: &Client, topic_prefix: &str, resource_name: &str) -> bool {
         return false;
     };
 
-    let _ = client.publish(format!("{}/status_bit", topic_prefix), QoS::AtLeastOnce, true, status.as_bytes());
-    let _ = client.publish(format!("{}/error", topic_prefix), QoS::AtLeastOnce, true, render_error_queue(&errors).as_bytes());
+    publish_patch(client, topic_prefix, &[
+        ("status_bit", serde_json::json!(status)),
+        ("error", serde_json::json!(render_error_queue(&errors))),
+    ]);
     true
 }
 
@@ -316,13 +327,15 @@ pub fn start_mqtt_daemon(broker_ip: String, port: u16, base_topic: String) -> Py
                                 map.remove(&topic_prefix);
                             }
                         }
+                        let mut fields = vec![
+                            ("reachable", serde_json::json!(0)),
+                            ("connected", serde_json::json!(0)),
+                            ("online_since", serde_json::Value::Null),
+                        ];
                         if last_active > 0 {
-                            let _ = client_heartbeat.publish(
-                                format!("{}/last_online", topic_prefix),
-                                QoS::AtLeastOnce, true, last_active.to_string().as_bytes());
+                            fields.push(("last_online", serde_json::json!(last_active.to_string())));
                         }
-                        let reachable_topic = format!("{}/reachable", topic_prefix);
-                        let _ = client_heartbeat.publish(reachable_topic, QoS::AtLeastOnce, true, "0".as_bytes());
+                        publish_patch(&client_heartbeat, &topic_prefix, &fields);
                     }
                 }
                 

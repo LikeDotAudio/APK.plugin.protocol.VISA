@@ -201,3 +201,34 @@ fn the_fallback_is_the_bench_default_and_is_reachable_by_the_ladder() {
     // would be one discovery could never have found.
     assert!(ladder(None, LineState::default()).contains(&FALLBACK_SETTINGS));
 }
+
+#[test]
+fn device_node_maps_dev_into_the_bound_host_directory_only_when_asked() {
+    assert_eq!(node_under("/dev/ttyUSB0", None), "/dev/ttyUSB0");
+    assert_eq!(node_under("/dev/ttyUSB0", Some("  ")), "/dev/ttyUSB0");
+    assert_eq!(node_under("/dev/ttyUSB0", Some("/host-dev/")), "/host-dev/ttyUSB0");
+    // Anything not under /dev is somebody's explicit path; leave it alone.
+    assert_eq!(node_under("/tmp/pty7", Some("/host-dev")), "/tmp/pty7");
+}
+
+#[test]
+fn declared_settings_parse_the_shape_the_label_prints() {
+    let s = parse_settings("9600 7E2").unwrap();
+    assert_eq!((s.baud, s.bits, s.parity, s.stop_bits, s.flow), (9600, 7, 'E', 2, Flow::None));
+    assert_eq!(parse_settings(&s.label()), Some(s));
+    assert_eq!(parse_settings("19200 8n1 rtscts").unwrap().flow, Flow::RtsCts);
+    for bad in ["", "9600", "fast 8N1", "9600 9N1", "9600 8X1", "9600 8N1 maybe", "9600 8N1 none extra"] {
+        assert_eq!(parse_settings(bad), None, "{bad:?}");
+    }
+}
+
+#[test]
+fn the_most_specific_declaration_wins() {
+    let spec = "*=9600 7E2, ttyUSB1=19200 8N1, EQAKb2A8J14=4800 7O1";
+    assert_eq!(pinned_from(spec, "ttyUSB0", "EGCQb2A8J14").unwrap().baud, 9600);
+    assert_eq!(pinned_from(spec, "ttyUSB1", "").unwrap().baud, 19200);
+    // The adapter serial follows the meter to whatever port it lands on.
+    assert_eq!(pinned_from(spec, "ttyUSB1", "EQAKb2A8J14").unwrap().baud, 4800);
+    assert_eq!(pinned_from("ttyUSB1=9600 7E2", "ttyUSB0", ""), None);
+    assert_eq!(pinned_from("/dev/ttyUSB0=9600 7E2", "ttyUSB0", "").unwrap().baud, 9600);
+}
