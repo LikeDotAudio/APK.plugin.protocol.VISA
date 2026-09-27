@@ -7,33 +7,30 @@
 //!
 //! Both own a MQTT client of their own and are spawned once from `visa_scan`. The
 //! heartbeat's contract is the important one and it is a hard-won constraint:
-//! it probes with a REAL VISA session, never a raw socket, because knocking on
+//! it probes with a REAL VXI-11 link, never a bare connect, because knocking on
 //! the VXI-11 RPC portmapper wedged this bench's LAN-GPIB gateways until they
 //! were power-cycled. See `spawn_visa_heartbeat`'s own docs.
 
-use crate::visa_constants::{VISA_PROBE_SCRIPT, VISA_WRITE_SCRIPT, VXI11_CLIENT_PY};
 use apkaudio_bench::trigger::is_truthy as is_truthy_trigger;
+use apkaudio_visa::settings::settings;
 
-// The scan's two topics live with the scan (PLAN-3316.01 step 6.6: they were
-// in the orchestrator's main.rs, which only ever handed them here). The
-// orchestrator's `discovered.rs` spells the state topic again for its read — it
-// is the panel builder's rebuild cue.
-/// Topic carrying live scan narration to anyone watching — currently the browser
-/// console (`MqttProvider.jsx`), which subscribes and prints each line.
-///
-/// Non-retained on purpose: this is an *event stream*, not state. A late joiner
-/// should not be shown the tail of a scan that finished an hour ago as though it
-/// were happening now. The resulting device records ARE retained; the narration
-/// about producing them is not.
-pub(crate) const SCAN_LOG_TOPIC: &str = "APK.audio/System/Protocols/visa/Scan/Log";
+mod harvest;
+mod narration;
+mod probe;
+mod publish;
+mod sighting;
+#[cfg(test)]
+mod test_support;
 
-/// Retained scan state: `scanning` | `idle`.
-///
-/// Retained, unlike the log, because this IS state — a page loaded mid-scan
-/// should know a scan is running. The Discovered-tab builder reads it and marks
-/// every row amber while a scan is in flight, so a stale table cannot be
-/// mistaken for a current one.
-pub(crate) const SCAN_STATE_TOPIC: &str = "APK.audio/System/Protocols/visa/Scan/State";
+pub(crate) use harvest::harvest_retained_documents;
+use harvest::harvest_retained_device_prefixes;
+pub(crate) use narration::{scan_log, set_scan_state};
+pub(crate) use probe::probe_idn_by_host;
+use probe::run_visa_probe;
+use publish::publish_patch;
+pub(crate) use publish::{send_state, wipe_device, wipe_legacy_leaves};
+pub(crate) use sighting::visa_sighting;
+
 
 /// Seconds between heartbeat probes. `APKAUDIO_VISA_HEARTBEAT_SECS=0` disables it.
 ///
@@ -67,12 +64,13 @@ const VISA_HEARTBEAT_FAILS: u32 = 2;
 
 /// Keep discovered instruments' liveness current between scans.
 ///
-/// Probes with the SAME `*IDN?` path the scan uses — one python process, one
-/// pyvisa session, opened and closed properly.
+/// Probes with the SAME `*IDN?` path the scan uses — one VXI-11 link (or one
+/// raw socket, or the serial hunter's one question), created and destroyed
+/// properly — `apkaudio_visa::instrument::probe_idn`.
 ///
 /// It is worth saying why, because the cheap-looking alternative is a trap. A
 /// previous version of this opened a bare TCP connection to each instrument's
-/// transport port instead: no python, no instrument traffic, microseconds per
+/// transport port instead: no link, no instrument traffic, microseconds per
 /// device. For `::SOCKET` instruments that is harmless. For VXI-11 it means
 /// knocking on the RPC portmapper (port 111), and this bench's LAN-GPIB gateways
 /// do not reclaim the state that leaves behind. After roughly twenty minutes of
@@ -81,7 +79,7 @@ const VISA_HEARTBEAT_FAILS: u32 = 2;
 /// needed a power cycle. A directly-attached instrument on the same network was
 /// unaffected, which is what identified the gateways as the victim.
 ///
-/// So: no raw-socket probing. A real VISA session, one at a time, is both the
+/// So: no bare-connect probing. A real link, one at a time, is both the
 /// honest signal (the instrument answered, not merely its gateway's portmapper)
 /// and the gentle one.
 pub(crate) fn spawn_visa_heartbeat(
@@ -272,50 +270,12 @@ pub(crate) fn spawn_visa_heartbeat(
     });
 }
 
-/// The instrument as a presence sighting, built from its device document.
-///
-/// ONE builder for the scan and the heartbeat, so both report the SAME device
-/// id to the presence tracker: the heartbeat's re-verification is what keeps
-/// the tracker's clock (`PRESENCE_INACTIVE_AFTER`, the trust window) from
-/// running out between scans.
-///
-/// IDENTITY IS THE SERIAL WHEN THE SERIAL IS REAL, and the VISA resource
-/// otherwise — four HP 34401A DMMs on this bench all report serial "0".
-pub(crate) fn visa_sighting(
-    resource: &str,
-    doc: &serde_json::Map<String, serde_json::Value>,
-    online: bool,
-) -> apkaudio_contracts::device_publish::Sighting {
-    let field = |k: &str| apkaudio_bench::device_doc::text(doc, k).trim().to_string();
-    let model = {
-        let m = field("model");
-        if m.is_empty() { "Unknown".to_string() } else { m }
-    };
-    let mut sighting = apkaudio_contracts::device_publish::Sighting::new("visa", resource)
-        .class(&field("device_type"))
-        .made_by(&field("manufacturer"), &model)
-        .firmware(&field("firmware"))
-        .raw_idn(&field("raw_idn"))
-        .notes(&field("notes"))
-        .status(if online {
-            apkaudio_contracts::device_record::DeviceRecordStatus::Identified
-        } else {
-            apkaudio_contracts::device_record::DeviceRecordStatus::Unresponsive
-        })
-        .extra(apkaudio_contracts::device_record::DeviceRecordExtra {
-            midi: None,
-            visa: Some(apkaudio_contracts::device_record::DeviceRecordExtraVisa {
-                resource: resource.to_string(),
-            }),
-        });
-    if let Some(serial) = apkaudio_bench::device_doc::usable_serial(&field("serial")) {
-        sighting = sighting.serial(&serial);
-    }
-    sighting
-}
 
-/// The python probe's own ceiling.
-const PROBE_CEILING_SECS: u64 = PROBE_SELF_DEADLINE_SECS + 1;
+/// The longest one probe can hold its lane: its deadline plus the teardown
+/// allowed past it (`instrument::probe_ceiling`, from config.ini).
+fn probe_ceiling() -> std::time::Duration {
+    apkaudio_visa::instrument::probe_ceiling(settings())
+}
 
 /// Headroom kept under the TTL, so a rotation that runs a little long (a probe
 /// that sat out its ceiling) still lands inside the window.
@@ -334,14 +294,15 @@ pub(crate) fn heartbeat_pause(configured_secs: u64, devices: usize) -> std::time
     }
     let budget_ms = (apkaudio_bench::device_doc::VERIFIED_TTL_SECS - ROTATION_MARGIN_SECS) * 1000
         / devices as u64;
-    let pause_ms = budget_ms.saturating_sub(PROBE_CEILING_SECS * 1000).max(500);
+    let ceiling_ms = u64::try_from(probe_ceiling().as_millis()).unwrap_or(u64::MAX);
+    let pause_ms = budget_ms.saturating_sub(ceiling_ms).max(500);
     std::time::Duration::from_millis(pause_ms.min(configured_ms))
 }
 
 /// Can one full rotation at this pause visit every device inside the TTL, even
 /// when every probe sits out its ceiling?
 pub(crate) fn rotation_fits(pause: std::time::Duration, devices: usize) -> bool {
-    let per_device = pause + std::time::Duration::from_secs(PROBE_CEILING_SECS);
+    let per_device = pause + probe_ceiling();
     per_device * devices as u32
         <= std::time::Duration::from_secs(apkaudio_bench::device_doc::VERIFIED_TTL_SECS)
 }
@@ -381,159 +342,6 @@ pub(crate) fn heartbeat_verdict(
     }
 }
 
-/// The deadline the probe script keeps FOR ITSELF (VISA_PROBE_SCRIPT reads
-/// it from argv[2]): every open, query and raw-RPC timeout inside it fits in
-/// this, so an unanswered probe ends by closing its own session.
-pub(crate) const PROBE_SELF_DEADLINE_SECS: u64 = 4;
-/// How long a probe past its deadline gets, after SIGTERM, to close.
-const PROBE_TERM_GRACE_SECS: u64 = 3;
-
-/// Run one `*IDN?` probe and read its JSON answer.
-///
-/// ⚠️ THE VISA CLOSE IS PART OF THE KILLING. A probe used to be dropped at a
-///    3s ceiling while pyvisa's open (2s) + query (2s) + raw fallback were
-///    still running; the child kept going unobserved, and one killed mid-link
-///    left the session open ON THE GATEWAY — the E5810's status page showed an
-///    orphaned `44.44.44.166 … gpib7,5` session, held for its 7200s LAN
-///    keepalive, with the bus behind it. So: the script bounds itself below
-///    this ceiling and closes on every path; a probe that still overruns is
-///    asked (SIGTERM → the script's `finally` sends DESTROY_LINK and closes)
-///    before it is ever SIGKILLed.
-pub(crate) async fn run_visa_probe(resource: &str) -> Option<serde_json::Value> {
-    use tokio::io::AsyncReadExt;
-    let mut child = tokio::process::Command::new("python3")
-        .arg("-c")
-        .arg(format!("{VXI11_CLIENT_PY}{VISA_PROBE_SCRIPT}"))
-        .arg(resource)
-        .arg(PROBE_SELF_DEADLINE_SECS.to_string())
-        .stdout(std::process::Stdio::piped())
-        .stderr(std::process::Stdio::null())
-        .kill_on_drop(true)
-        .spawn()
-        .ok()?;
-    let mut stdout = child.stdout.take()?;
-    let ceiling = std::time::Duration::from_secs(PROBE_SELF_DEADLINE_SECS + 1);
-    let finished = tokio::time::timeout(ceiling, async {
-        let mut buf = Vec::new();
-        let _ = stdout.read_to_end(&mut buf).await;
-        let _ = child.wait().await;
-        buf
-    })
-    .await;
-    match finished {
-        Ok(buf) => serde_json::from_slice(&buf).ok(),
-        Err(_) => {
-            if let Some(pid) = child.id() {
-                let _ = tokio::process::Command::new("sh")
-                    .arg("-c")
-                    .arg(format!("kill -TERM {pid}"))
-                    .status()
-                    .await;
-            }
-            let grace = std::time::Duration::from_secs(PROBE_TERM_GRACE_SECS);
-            if tokio::time::timeout(grace, child.wait()).await.is_err() {
-                let _ = child.kill().await;
-            }
-            None
-        }
-    }
-}
-
-/// Change some fields of a device and republish its WHOLE document. A device
-/// this process never published has no document to amend, so says nothing.
-fn publish_patch(client: &rumqttc::Client, prefix: &str, fields: &[(&str, serde_json::Value)]) {
-    if let Some(doc) = apkaudio_bench::device_doc::patch(prefix, fields) {
-        send_state(client, prefix, true, doc);
-    }
-}
-
-/// Hand one QoS-1 message to `client` WITHOUT PARKING A RUNTIME WORKER.
-///
-/// `rumqttc::Client::publish` is a blocking flume send into a queue of 10. The
-/// scan and the heartbeat are `tokio::spawn` tasks, and in the orchestrator that
-/// runtime was the one `axum::serve` used: with the broker gone (the drain thread
-/// sits in `broker_backoff`, up to 60 s) the eleventh publish parked a worker,
-/// and enough of them parked the web API with it — the SPOG shape PLAN-3317.01
-/// fixed in `spog_bridge.rs`. In `apk-visa` the other tasks on the runtime are
-/// the scan's own, and the rule holds for the same reason.
-///
-/// NOT `try_publish` AND DROP, which is right for a fader and wrong here: these
-/// are retained device documents, deletes and SCPI writes, and a dropped one is
-/// a wrong bus until the next scan. So the fast path is `try_publish`; only a
-/// full queue waits, and it waits inside `block_in_place`, which hands the
-/// worker's other tasks (the HTTP server's among them) to another worker
-/// first. Off the runtime — a plain thread — it simply waits, which is what a
-/// dedicated thread is for. It must never be called on the thread that drives
-/// the client's `Connection`: that thread is the only thing that empties the
-/// queue (see the Clear handler in `spawn_visa_write_daemon`).
-///
-/// Returns whether the message was queued.
-pub(crate) fn send_state(
-    client: &rumqttc::Client,
-    topic: impl Into<String>,
-    retain: bool,
-    payload: impl Into<Vec<u8>>,
-) -> bool {
-    let (topic, payload) = (topic.into(), payload.into());
-    match client.try_publish(topic.clone(), rumqttc::QoS::AtLeastOnce, retain, payload.clone()) {
-        Ok(()) => true,
-        Err(_full_or_gone) => {
-            match off_the_worker(|| client.publish(topic.clone(), rumqttc::QoS::AtLeastOnce, retain, payload)) {
-                Ok(()) => true,
-                Err(e) => {
-                    eprintln!("   🛑 [VISA] {topic} not published — {e}");
-                    false
-                }
-            }
-        }
-    }
-}
-
-/// Run a call that may block without holding a runtime worker hostage.
-///
-/// `block_in_place` on a multi-thread runtime (the orchestrator's), a plain
-/// call anywhere else: a current-thread runtime cannot hand its tasks away and
-/// `block_in_place` panics there, and a plain thread has no worker to protect.
-/// Same rule as `off_the_worker` in plugin:MIDI (PLAN-3317.01).
-pub(crate) fn off_the_worker<T>(call: impl FnOnce() -> T) -> T {
-    match tokio::runtime::Handle::try_current() {
-        Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
-            tokio::task::block_in_place(call)
-        }
-        _ => call(),
-    }
-}
-
-/// Delete a device: its document, and every per-field leaf the old layout
-/// ever wrote beneath it, so no fossil outlives the migration. MQTT has no
-/// delete-by-wildcard; an empty retained payload per exact topic is the delete.
-pub(crate) fn wipe_device(client: &rumqttc::Client, prefix: &str) {
-    apkaudio_bench::device_doc::forget(prefix);
-    send_state(client, prefix, true, Vec::<u8>::new());
-    wipe_legacy_leaves(client, prefix);
-}
-
-/// Only the old per-field leaves under a device, leaving its document alone.
-pub(crate) fn wipe_legacy_leaves(client: &rumqttc::Client, prefix: &str) {
-    for leaf in apkaudio_bench::device_doc::LEGACY_LEAVES {
-        // `Write`/`Read` are live channels of a device still in use; they are
-        // emptied when the scan republishes it.
-        if leaf == "Write" || leaf == "Read" {
-            continue;
-        }
-        send_state(client, format!("{prefix}/{leaf}"), true, Vec::<u8>::new());
-    }
-}
-
-pub(crate) fn set_scan_state(client: &rumqttc::Client, state: &str) {
-    send_state(client, SCAN_STATE_TOPIC, true, state.as_bytes().to_vec());
-}
-
-/// Print a scan line to the container log AND publish it to the bus.
-///
-/// The container log is invisible to anyone running the UI — which is the whole
-/// problem this solves. Everything that matters goes on the bus (design audit
-/// §4.6); this is that principle applied to the scan.
 /// Re-hunt one serial port and republish its one document — see REFRESH_TOPIC.
 ///
 /// Written to the topic the instrument already has, so a refresh never moves
@@ -568,8 +376,7 @@ fn refresh_serial(
         return;
     }
     let now = device_doc::now_secs();
-    let mut counts = std::collections::HashMap::new();
-    let Some(row) = apkaudio_visa::serial_publish::rows_for(vec![finding], &mut counts, now).pop() else { return };
+    let Some(row) = apkaudio_visa::serial_publish::rows_for(vec![finding], now).pop() else { return };
     // `…/<type>/<model>/Dev<n>`: the same type and model is the same row.
     let family = |p: &str| p.rsplit_once('/').map(|(head, _)| head.to_string());
     if !row.commandable {
@@ -588,223 +395,6 @@ fn refresh_serial(
             row.message));
         let _ = rescan_tx.try_send(());
     }
-}
-
-pub(crate) fn scan_log(client: &rumqttc::Client, level: &str, message: impl AsRef<str>) {
-    let message = message.as_ref();
-    println!("   📡 [VISA SCAN] {message}");
-    let ts = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_secs())
-        .unwrap_or(0);
-    // THE LEVEL IS A CONTRACT NOW, AND FOR ITS WHOLE LIFE IT WAS A COMMENT.
-    //
-    // This used to be a `serde_json::json!` literal whose only declaration of
-    // the level vocabulary was a trailing `// "info" | "ok" | "warn" | "error"`
-    // on the field. `ok` is in that comment, on the wire, and toned green by
-    // two front-end files -- and it was in NO vocabulary the contracts package
-    // exported, because `LOG_LEVELS` judges a topic SEGMENT of the `System/Log`
-    // family and this level rides in a PAYLOAD. So nothing anywhere could have
-    // caught a typo here. `apkaudio_contracts::scan_log_line` is that
-    // vocabulary, generated from the same zod schema the front end's shape
-    // comes from. PLAN-1040.01.
-    let line = match apkaudio_contracts::scan_log_line::line(level, message, ts) {
-        Ok(line) => line,
-        Err(fault) => {
-            // A refusal must not cost the sentence: this is live-event
-            // narration a human is watching, and losing the line entirely is a
-            // worse outcome than toning it neutrally. Say what was wrong in the
-            // container log -- the one reader that can act on it -- and send
-            // the line as `info`, which is what every consumer already falls
-            // back to for a level it cannot tone.
-            eprintln!("   ⚠️  [VISA SCAN] {fault}");
-            match apkaudio_contracts::scan_log_line::line("info", message, ts) {
-                Ok(line) => line,
-                Err(_) => return, // an empty message; there is nothing to narrate
-            }
-        }
-    };
-    let Ok(payload) = serde_json::to_string(&line) else { return };
-    // QoS 0, non-retained: dropping a narration line under load is preferable to
-    // slowing the scan down for it — and `try_publish` is what makes that true.
-    // `publish` waited for room in the queue, so with the broker gone the
-    // narration parked the scan's runtime worker (PLAN-3317.01 follow-up). The
-    // line is already in the container log above.
-    let _ = client.try_publish(SCAN_LOG_TOPIC, rumqttc::QoS::AtMostOnce, false, payload.into_bytes());
-}
-
-
-/// Ask `*IDN?` of every candidate, concurrently — but one lane per HOST.
-///
-/// THE LANE IS THE HOST, AND THAT IS THE ONLY THING HERE THAT IS NOT PARALLEL.
-///
-/// Probing is a python3 subprocess with a three-second ceiling, and it spends
-/// all three of them waiting on a socket. Twenty-six candidates in a row is a
-/// minute and a quarter of a boot in which nothing at all is computed, which is
-/// why the old single-file loop had to go.
-///
-/// It does not follow that every probe can run at once. A GPIB-to-LAN gateway
-/// is ONE TCP endpoint serving several instruments behind it, and it serves one
-/// link at a time — the same fact that makes `spawn_visa_heartbeat` stand aside
-/// during a scan. Two probes racing for one gateway is how a healthy instrument
-/// reports as missing, which is the exact failure this whole file keeps trying
-/// not to cause.
-///
-/// So resources are grouped by the host in their VISA address: different hosts
-/// are asked simultaneously, resources sharing a host are asked in turn. On this
-/// bench that is roughly ten lanes rather than one, and no gateway is ever
-/// spoken to twice at the same moment.
-///
-/// Returns one entry per candidate, IN CANDIDATE ORDER, so that the caller's
-/// order-dependent attribution is untouched by which host happened to answer
-/// first. `None` means the probe produced nothing parseable — a timeout, a
-/// missing python3, or garbage on stdout.
-pub(crate) async fn probe_idn_by_host(candidates: Vec<String>) -> Vec<(String, Option<serde_json::Value>)> {
-    if candidates.is_empty() {
-        return Vec::new();
-    }
-
-    // `TCPIP::<host>::INSTR`, `TCPIP::<host>::<port>::SOCKET` and
-    // `TCPIP::<host>::gpib0,17::INSTR` all name the host in the same place.
-    // Anything else — USB::, GPIB::, ASRL:: — is a local bus with no shared
-    // endpoint to protect, so it gets a lane of its own under its own name.
-    fn lane_of(resource: &str) -> String {
-        let mut parts = resource.split("::");
-        match (parts.next(), parts.next()) {
-            (Some(scheme), Some(host)) if scheme.to_ascii_uppercase().starts_with("TCPIP") => {
-                host.to_ascii_lowercase()
-            }
-            _ => resource.to_string(),
-        }
-    }
-
-    let mut lanes: std::collections::HashMap<String, Vec<(usize, String)>> =
-        std::collections::HashMap::new();
-    for (idx, resource) in candidates.iter().enumerate() {
-        lanes.entry(lane_of(resource)).or_default().push((idx, resource.clone()));
-    }
-    println!("   🔀 [VISA AGENT] probing {} resource(s) across {} host lane(s)",
-             candidates.len(), lanes.len());
-
-    let mut set = tokio::task::JoinSet::new();
-    for (_lane, work) in lanes {
-        set.spawn(async move {
-            let mut answers = Vec::with_capacity(work.len());
-            for (idx, resource) in work {
-                let parsed = run_visa_probe(&resource).await;
-                answers.push((idx, parsed));
-            }
-            answers
-        });
-    }
-
-    let mut by_index: Vec<Option<serde_json::Value>> = (0..candidates.len()).map(|_| None).collect();
-    while let Some(joined) = set.join_next().await {
-        // A panicking lane loses its own results and nobody else's. It used to
-        // be able to take the scan with it.
-        let Ok(answers) = joined else { continue };
-        for (idx, parsed) in answers {
-            by_index[idx] = parsed;
-        }
-    }
-
-    candidates.into_iter().zip(by_index).collect()
-}
-
-/// Collect the device-topic prefixes already retained on the broker.
-///
-/// MQTT has no "delete by wildcard": clearing retained state requires publishing
-/// an empty payload to each exact topic. So to tidy up after a previous run we
-/// must first find out what that run left behind.
-///
-/// Subscribes to the device wildcard, drains retained deliveries for a short
-/// window, and returns the distinct `.../<Category>/<Model>/<DevN>` prefixes.
-pub(crate) fn harvest_retained_device_prefixes(host: &str, port: u16) -> Vec<String> {
-    harvest_retained_devices(host, port).into_keys().collect()
-}
-
-/// The same sweep, keeping the `resource` each device was last reachable at.
-///
-/// THE BUS IS ALREADY THE MEMORY. `resource` is one of the fourteen retained
-/// device keys, so the address every instrument answered on last time has been
-/// sitting on the broker across every restart — and this function threw it
-/// away, returning only the topic prefixes it needed for the cleanup.
-///
-/// Keeping it is what lets a scan start with "we found this here last time,
-/// check there first" instead of walking 254 addresses to rediscover a bench
-/// that has not moved. No new file, no cache to go stale, and it works for a
-/// second machine attaching to the same broker: whatever the bus remembers is
-/// what the next scan starts from.
-///
-/// An empty string is a real value here and means the prefix is known but the
-/// address is not — a device adopted from a run whose `resource` had already
-/// been cleared. The caller filters those; it must not probe "".
-pub(crate) fn harvest_retained_devices(host: &str, port: u16) -> std::collections::HashMap<String, String> {
-    harvest_retained_documents(host, port)
-        .into_iter()
-        .map(|(prefix, (resource, _))| (prefix, resource))
-        .collect()
-}
-
-/// The same sweep, keeping each device's whole document as well, so the boot
-/// can hold it to the trust window (see `device_doc::adopt`). `None` for a
-/// device known only from legacy per-field leaves.
-pub(crate) fn harvest_retained_documents(
-    host: &str,
-    port: u16,
-) -> std::collections::HashMap<String, (String, Option<serde_json::Map<String, serde_json::Value>>)> {
-    use std::collections::HashMap;
-
-    let mut opts = rumqttc::MqttOptions::new("apkaudio-visa-retained-harvest", host, port);
-    opts.set_keep_alive(std::time::Duration::from_secs(5));
-    if let Some((username, password)) = apkaudio_contracts::broker_auth::credentials() {
-        opts.set_credentials(username, password);
-    }
-    let (client, mut connection) = rumqttc::Client::new(opts, 64);
-    if client
-        .subscribe("APK.audio/System/Protocols/visa/Device/#", rumqttc::QoS::AtLeastOnce)
-        .is_err()
-    {
-        return HashMap::new();
-    }
-
-    let mut prefixes: HashMap<String, (String, Option<serde_json::Map<String, serde_json::Value>>)> = HashMap::new();
-    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(1500);
-    for notification in connection.iter() {
-        if std::time::Instant::now() > deadline {
-            break;
-        }
-        if let Ok(rumqttc::Event::Incoming(rumqttc::Packet::Publish(p))) = notification {
-            // Only retained deliveries describe prior state; live traffic during
-            // the window is somebody else's business.
-            if !p.retain || p.payload.is_empty() {
-                continue;
-            }
-            // .../Device/<Category>/<Model>/<DevN>  carrying the device document.
-            if let Some(doc) = apkaudio_bench::device_doc::parse(&p.payload) {
-                if p.topic.split('/').count() == 8 {
-                    let resource = apkaudio_bench::device_doc::text(&doc, "resource");
-                    prefixes.insert(p.topic.clone(), (resource.trim().chars().take(200).collect(), Some(doc)));
-                }
-                continue;
-            }
-            // LEGACY: .../Device/<Category>/<Model>/<DevN>/<key>  ->  strip <key>.
-            // Still read, so the first boot after the migration adopts — and
-            // then wipes — the old per-field rows.
-            if let Some((prefix, key)) = p.topic.rsplit_once('/') {
-                if prefix.contains("/Device/") && prefix != "APK.audio/System/Protocols/visa/Device" {
-                    let entry = prefixes.entry(prefix.to_string()).or_default();
-                    if key == "resource" {
-                        // Clipped and trimmed: this becomes an argv to a probe
-                        // subprocess, and it arrived off a broker.
-                        entry.0 = String::from_utf8_lossy(&p.payload).trim().chars().take(200).collect();
-                    }
-                }
-            }
-        }
-    }
-    let _ = client.disconnect();
-    prefixes
 }
 
 
@@ -840,7 +430,7 @@ pub(crate) fn spawn_visa_write_daemon(
     // 10 KB, so those publishes were dropped on send: the query ran, the
     // instrument answered, and nothing ever appeared on the bus. Matches the
     // 256 MB the KOMAND agent already allows on its side.
-    mqttoptions_sub.set_max_packet_size(256 * 1024 * 1024, 256 * 1024 * 1024);
+    mqttoptions_sub.set_max_packet_size(settings().mqtt_max_packet_bytes, settings().mqtt_max_packet_bytes);
     let (mqtt_client_sub, mut mqtt_connection_sub) = rumqttc::Client::new(mqttoptions_sub, 10);
 
     // THERE IS A SECOND CONSUMER OF THIS EXACT FILTER, AND IT IS NOT REACHED.
@@ -848,16 +438,17 @@ pub(crate) fn spawn_visa_write_daemon(
     // `apkaudio-visa`'s own `mqtt/logic_mqtt_listen.rs:165-216` serves the same
     // `…/+/+/+/Write` shape and reads a DIFFERENT payload: it unwraps
     // `{correlation_id, command}`, executes only the command, and echoes
-    // `{correlation_id, result}` back on `/Read`. This consumer hands the whole
-    // payload to `python3` as argv below (`:476-480`), so that envelope would go
-    // to the instrument as SCPI — the two are not interchangeable and neither
-    // file named the other until PLAN-273.01.
+    // `{correlation_id, result}` back on `/Read`. This consumer sends the whole
+    // payload to the instrument (`instrument::write` below), so that envelope
+    // would go out as SCPI — the two are not interchangeable and neither file
+    // named the other until PLAN-273.01.
     //
     // Reachability is the asymmetry: that arm is only entered through
-    // `start_mqtt_daemon`, a `#[pyfunction]` whose one caller anywhere is
-    // `Protocol-visa/Test/visa_tester.py:119`. This thread is started by
-    // `apk-visa`. So there is one contract on the wire today and two written
-    // down, and WHICH ONE IS THE CONTRACT IS AN OPEN DECISION, not an oversight.
+    // `start_mqtt_daemon`, a `#[pyfunction]` behind the `python` feature, whose
+    // one caller was `Test/visa_tester.py` (deleted with the Python probe).
+    // This thread is started by `apk-visa`. So there is one contract on the
+    // wire today and two written down, and WHICH ONE IS THE CONTRACT IS AN OPEN
+    // DECISION, not an oversight.
     //
     // If the id is brought here: `/Reply` (`:512-525`) is the surface for it —
     // it is unretained and already carries `command`, `raw` and `resource` —
@@ -872,10 +463,11 @@ pub(crate) fn spawn_visa_write_daemon(
 
     // Instrument writes run on their OWN thread, and a superseded one is dropped.
     //
-    // Each write costs a fresh `python3` + pyvisa import + VXI-11 link — a few
-    // hundred milliseconds. Running that inline on the event loop meant the whole
-    // consumer stalled for the duration, so a fader drag emitting eight values
-    // queued eight interpreters back to back: KOMAND had already reached 535 MHz
+    // Each write costs a fresh VXI-11 link — portmapper, create, write, destroy,
+    // over a gateway — and it used to cost a `python3` + pyvisa import on top.
+    // Running that inline on the event loop meant the whole consumer stalled for
+    // the duration, so a fader drag emitting eight values queued eight
+    // exchanges back to back: KOMAND had already reached 535 MHz
     // while the instrument was still being told 476. The panel led the hardware
     // by seconds and every other subscription waited behind it.
     //
@@ -894,6 +486,9 @@ pub(crate) fn spawn_visa_write_daemon(
         let mqtt_client_worker = mqtt_client_sub.clone();
         std::thread::spawn(move || {
             let (lock, cvar) = &*write_queue;
+            // Failures IN A ROW, per resource. Any success zeroes it. Lives
+            // here because this thread is the only one that talks to them.
+            let mut failures: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
             loop {
                 let job = {
                     let mut q = lock.lock().unwrap();
@@ -912,70 +507,103 @@ pub(crate) fn spawn_visa_write_daemon(
                     let _ = rescan_tx_worker.try_send(());
                 }
 
-                // SECURITY: the resource and the SCPI command are passed as
-                // argv, never interpolated into the script body. The previous
-                // version built the source with `payload.replace("'", "\\'")`,
-                // which is not an escape — it writes a backslash into Python
-                // source, so a payload ending in a backslash consumed the
-                // closing quote and broke out into executable code. The
-                // payload arrives raw off MQTT, so that was remote code
-                // execution. As argv, a payload containing quotes,
-                // backslashes, or newlines is inert data to the interpreter.
-                if let Ok(output) = std::process::Command::new("python3")
-                    .arg("-c")
-                    .arg(format!("{VXI11_CLIENT_PY}{VISA_WRITE_SCRIPT}"))
-                    .arg(&resource_name)
-                    .arg(&payload)
-                    .output()
-                {
-                    let out_str = String::from_utf8_lossy(&output.stdout).trim().to_string();
-
+                // NO INTERPRETER, SO NOTHING TO ESCAPE INTO. The command used to
+                // go to `python3 -c` — first spliced into the script source
+                // with `payload.replace("'", "\\'")`, which is not an escape
+                // (a payload ending in a backslash broke out into executable
+                // code: remote code execution off MQTT), then as argv. It is
+                // now bytes on the instrument's link and nothing else reads it.
+                // EVERY OUTCOME IS SAID ON `/Reply`, failures included. A failure
+                // used to go to this log and nowhere else, so whoever asked
+                // could not tell "still working" from "gave up" and had to put
+                // a clock on it. Now the one who asked blocks on its answer and
+                // the answer always comes: the reply, or the error that ended it.
+                let raw = match apkaudio_visa::instrument::write_bytes(&resource_name, &payload, settings()) {
+                    Ok(raw) => raw,
                     // A failure is not a reading.
                     //
-                    // The VISA helper reports faults on stdout like any other
-                    // answer, so an error string is indistinguishable from a
-                    // measurement to everything downstream. Publishing it landed
-                    // `Reading/bandwidth_settings/resolution = ERROR: … Hz` on a
-                    // RETAINED topic — a listener would unit-convert it, and it
-                    // would sit there until the next successful query replaced
-                    // it. Which never comes, if the instrument stays unreachable.
-                    if out_str.starts_with("ERROR:") {
-                        eprintln!("      ⚠️ [VISA MQTT] {} -> {}", resource_name, out_str);
+                    // The Python helper reported faults on stdout like any other
+                    // answer, so an error string was indistinguishable from a
+                    // measurement to everything downstream. Publishing it
+                    // landed `Reading/bandwidth_settings/resolution = ERROR: … Hz`
+                    // on a RETAINED topic — a listener would unit-convert it, and
+                    // it would sit there until the next successful query
+                    // replaced it. Which never comes, if the instrument stays
+                    // unreachable. So `/Read` is left alone and only `/Reply`,
+                    // which is an event and not state, carries it.
+                    Err(why) => {
+                        eprintln!("      ⚠️ [VISA MQTT] {} -> ERROR: {}", resource_name, why);
+                        let in_row = failures.entry(resource_name.clone()).or_insert(0);
+                        *in_row += 1;
+                        let d = diagnose_failure(&resource_name, &payload, *in_row, settings());
+                        if d.cleared {
+                            // A clean slate: the next failure counts from one,
+                            // and clears again only after as many more.
+                            *in_row = 0;
+                        }
+                        let said = format!("{why} — {}", d.reason);
+                        eprintln!("      🔎 [VISA MQTT] {} -> {}", resource_name, d.reason);
+                        publish_reply_with(&mqtt_client_worker, &topic_prefix, &resource_name, &payload,
+                                           Err(&said), &d.fields());
+                        // The same drained queue the heartbeat's check-in
+                        // writes, on the same field, so the device's document
+                        // says what its last refusal was.
+                        if let Ok(queue) = &d.queue {
+                            if !queue.is_empty() {
+                                publish_patch(&mqtt_client_worker, &topic_prefix, &[(
+                                    "error",
+                                    apkaudio_visa::pyvisa_wrapper::render_error_queue(queue).into(),
+                                )]);
+                            }
+                        }
                         continue;
                     }
-
-                    if payload.contains('?') {
-                        println!("      ⮜ [VISA MQTT] {} response -> {}", resource_name, out_str);
-                        let read_topic = format!("{}/Read", topic_prefix);
-                        let _ = mqtt_client_worker.publish(read_topic, rumqttc::QoS::AtLeastOnce, true, out_str.as_bytes());
-
-                        // Say WHICH QUESTION this answers.
-                        //
-                        // `/Read` carries a bare string, so a reply cannot be
-                        // told from any other reply on the same device: the
-                        // heartbeat's `*IDN?` lands on the same topic as a
-                        // frequency query and overwrites it. Nothing downstream
-                        // can decompose a compound answer it cannot attribute.
-                        // Pairing the query with its answer here is what lets
-                        // KOMAND look the command up and publish each field as its
-                        // own reading. Non-retained: this is an event about one
-                        // exchange, while the readings it produces are state.
-                        let envelope = serde_json::json!({
-                            "command": payload,
-                            "raw": out_str,
-                            "resource": resource_name,
-                        });
-                        let _ = mqtt_client_worker.publish(
-                            format!("{}/Reply", topic_prefix),
-                            rumqttc::QoS::AtLeastOnce,
-                            false,
-                            envelope.to_string().into_bytes(),
-                        );
-                        let write_topic = format!("{}/Write", topic_prefix);
-                        let _ = mqtt_client_worker.publish(write_topic, rumqttc::QoS::AtLeastOnce, true, "");
-                    } else if !out_str.is_empty() {
-                        println!("      ⚠️ [VISA MQTT] {} warning/error -> {}", resource_name, out_str);
+                };
+                failures.remove(&resource_name);
+                if payload.contains('?') {
+                    // A definite-length block (trailing terminator allowed) whose
+                    // payload is NOT text: a picture, BYTE/WORD waveform data.
+                    // A block of ASCII numbers stays a text reply — readable, and
+                    // lossless through `decode_reply` because it is all printable ASCII.
+                    let whole = apkaudio_visa::instrument::block_len(&raw)
+                        .filter(|n| *n <= raw.len() && raw[*n..].iter().all(u8::is_ascii_whitespace));
+                    let raw = match whole { Some(n) => raw[..n].to_vec(), None => raw };
+                    let block = whole.is_some()
+                        && !raw.iter().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace());
+                    if block {
+                        println!("      ⮜ [VISA MQTT] {} response -> binary block, {} bytes", resource_name, raw.len());
                     }
+                    let out_str = if block { String::new() } else { apkaudio_visa::vxi11::decode_reply(&raw) };
+                    if !block {
+                        println!("      ⮜ [VISA MQTT] {} response -> {}", resource_name, out_str);
+                    }
+                    // A block goes to `/Read` as its bytes, NOT retained: a
+                    // screen image is an answer to one question, and a retained
+                    // copy would be replayed to every subscriber that ever joins.
+                    let read_topic = format!("{}/Read", topic_prefix);
+                    let _ = if block {
+                        mqtt_client_worker.publish(read_topic, rumqttc::QoS::AtLeastOnce, false, raw.clone())
+                    } else {
+                        mqtt_client_worker.publish(read_topic, rumqttc::QoS::AtLeastOnce, true, out_str.as_bytes())
+                    };
+
+                    // Say WHICH QUESTION this answers.
+                    //
+                    // `/Read` carries a bare string, so a reply cannot be
+                    // told from any other reply on the same device: the
+                    // heartbeat's `*IDN?` lands on the same topic as a
+                    // frequency query and overwrites it. Nothing downstream
+                    // can decompose a compound answer it cannot attribute.
+                    // Pairing the query with its answer here is what lets
+                    // KOMAND look the command up and publish each field as its
+                    // own reading. Non-retained: this is an event about one
+                    // exchange, while the readings it produces are state.
+                    publish_reply(&mqtt_client_worker, &topic_prefix, &resource_name, &payload,
+                                  Ok(if block { Answer::Block(&raw) } else { Answer::Text(&out_str) }));
+                    let write_topic = format!("{}/Write", topic_prefix);
+                    let _ = mqtt_client_worker.publish(write_topic, rumqttc::QoS::AtLeastOnce, true, "");
+                } else {
+                    publish_reply(&mqtt_client_worker, &topic_prefix, &resource_name, &payload, Ok(Answer::Done));
                 }
             }
         });
@@ -1068,6 +696,9 @@ pub(crate) fn spawn_visa_write_daemon(
                         .filter(|r| !r.trim().is_empty());
                     if resource.is_none() {
                         println!("   ↩️  [VISA MQTT] no connected resource for {topic_prefix} — bounced: {payload}");
+                        // Said, not just logged: whoever sent it is waiting.
+                        publish_reply(&mqtt_client_sub, topic_prefix, "", &payload,
+                                      Err("bounced: no connected resource for this device right now"));
                     }
                     if let Some(resource_name) = resource {
                         // Hand off and go straight back to reading the socket —
@@ -1079,7 +710,7 @@ pub(crate) fn spawn_visa_write_daemon(
                             // An IDENTICAL query still pending would return an
                             // identical answer to the same uncorrelated /Read
                             // topic, so running it twice buys nothing and costs
-                            // another interpreter. This matters because every
+                            // another link. This matters because every
                             // readback-bearing control queues one query per
                             // sample of a drag; without this, closing the loop
                             // would reintroduce exactly the backlog that moving
@@ -1103,6 +734,172 @@ pub(crate) fn spawn_visa_write_daemon(
             }
         }
     });
+}
+
+/// What one exchange produced, for [`publish_reply`].
+enum Answer<'a> {
+    Text(&'a str),
+    Block(&'a [u8]),
+    Done,
+}
+
+/// What the instrument was asked after a Write failed, and what it said.
+struct Diagnosis {
+    /// One human sentence, appended to the error on `/Reply`.
+    reason: String,
+    /// The drained error queue, or why it could not be read.
+    queue: Result<Vec<String>, String>,
+    /// Failures in a row on this resource, this one included.
+    in_row: u32,
+    /// Whether `clear_command` was sent (and accepted) after the drain.
+    cleared: bool,
+}
+
+impl Diagnosis {
+    /// The extra fields `/Reply` carries beside `error`.
+    fn fields(&self) -> Vec<(&'static str, serde_json::Value)> {
+        let mut out = vec![("failures_in_row", self.in_row.into()), ("cleared", self.cleared.into())];
+        match &self.queue {
+            Ok(q) => out.push(("instrument_errors", serde_json::json!(q))),
+            Err(why) => out.push(("error_queue_unread", why.as_str().into())),
+        }
+        out
+    }
+}
+
+/// After a failed Write: drain the error queue, and when `in_row` has reached
+/// `failures_before_clear`, send `clear_command`.
+///
+/// The three answers mean three different things, and the reason says which:
+/// - the queue holds entries — the instrument is alive and REFUSED this
+///   command; the entries are why (`-113,"Undefined header"`);
+/// - the queue is empty — alive, answered the error query, said nothing
+///   about this one (slow measurement, a query that needs another mode);
+/// - the error query timed out too — the instrument, or its link, is not
+///   answering anything. The clear is still tried: it is the only thing left.
+///
+/// The error query itself failing is not diagnosed again (no drain of a drain).
+/// The count in a row is NOT in `reason`: it rides as `failures_in_row`, so a
+/// page tallying errors by message keeps one row per cause, not one per count.
+fn diagnose_failure(resource: &str, command: &str, in_row: u32, s: &apkaudio_visa::settings::Settings) -> Diagnosis {
+    let asking_errors = command.trim().eq_ignore_ascii_case(s.error_query.trim());
+    let queue = if asking_errors {
+        Err("the failed command was the error query".to_string())
+    } else {
+        apkaudio_visa::instrument::read_error_queue(resource, s)
+    };
+    let mut reason = match &queue {
+        Ok(q) if !q.is_empty() => format!("instrument says: {}", q.join(" | ")),
+        Ok(_) => "error queue empty — the instrument is answering, just not this".to_string(),
+        Err(why) => format!("{} did not answer either ({why}) — the instrument is not answering", s.error_query),
+    };
+    let mut cleared = false;
+    if s.failures_before_clear > 0 && in_row >= s.failures_before_clear {
+        match apkaudio_visa::instrument::write_bytes_within(resource, &s.clear_command, s.error_query_timeout, s) {
+            Ok(_) => {
+                cleared = true;
+                reason.push_str(&format!(" · sent {}", s.clear_command));
+            }
+            Err(why) => reason.push_str(&format!(" · {} failed too ({why})", s.clear_command)),
+        }
+    }
+    Diagnosis { reason, queue, in_row, cleared }
+}
+
+/// One exchange's outcome on `<device>/Reply` — the reply, the binary block
+/// (base64, with its size and format), `done` for a set, or the error.
+fn publish_reply(client: &rumqttc::Client, topic_prefix: &str, resource: &str, command: &str,
+                 outcome: Result<Answer<'_>, &str>) {
+    publish_reply_with(client, topic_prefix, resource, command, outcome, &[]);
+}
+
+/// [`publish_reply`], with `extra` fields beside the outcome — a failure's
+/// diagnosis (`instrument_errors`, `failures_in_row`, `cleared`).
+fn publish_reply_with(client: &rumqttc::Client, topic_prefix: &str, resource: &str, command: &str,
+                      outcome: Result<Answer<'_>, &str>, extra: &[(&str, serde_json::Value)]) {
+    let mut envelope = serde_json::json!({ "command": command, "resource": resource });
+    for (k, v) in extra {
+        envelope[*k] = v.clone();
+    }
+    match outcome {
+        Ok(Answer::Text(raw)) => { envelope["raw"] = raw.into(); }
+        Ok(Answer::Block(bytes)) => {
+            let header = apkaudio_visa::instrument::block_len(bytes)
+                .map(|total| total - payload_len(bytes)).unwrap_or(0);
+            let payload = &bytes[header..];
+            envelope["block"] = serde_json::json!({
+                "bytes": payload.len(),
+                "format": sniff_format(payload),
+                "base64": base64(payload),
+            });
+        }
+        Ok(Answer::Done) => { envelope["done"] = true.into(); }
+        Err(why) => { envelope["error"] = why.into(); }
+    }
+    let _ = client.publish(format!("{topic_prefix}/Reply"), rumqttc::QoS::AtLeastOnce, false,
+                           envelope.to_string().into_bytes());
+}
+
+/// The payload length a definite-length block's header declares.
+fn payload_len(block: &[u8]) -> usize {
+    let digits = block.get(1).and_then(|d| (*d as char).to_digit(10)).unwrap_or(0) as usize;
+    block.get(2..2 + digits).and_then(|n| std::str::from_utf8(n).ok()?.parse().ok()).unwrap_or(0)
+}
+
+/// What a block's bytes are, by their own magic number — so a screen dump can
+/// be shown as the picture it is.
+fn sniff_format(payload: &[u8]) -> &'static str {
+    match payload {
+        [b'B', b'M', ..] => "bmp",
+        [0x89, b'P', b'N', b'G', ..] => "png",
+        [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => "tiff",
+        [0xFF, 0xD8, ..] => "jpeg",
+        [b'G', b'I', b'F', ..] => "gif",
+        _ => "binary",
+    }
+}
+
+/// Standard base64 with padding. Twenty lines rather than a crate for one call.
+fn base64(bytes: &[u8]) -> String {
+    const ABC: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let n = chunk.iter().enumerate().fold(0u32, |n, (i, b)| n | (*b as u32) << (16 - 8 * i));
+        for i in 0..4 {
+            if i <= chunk.len() {
+                out.push(ABC[(n >> (18 - 6 * i) & 63) as usize] as char);
+            } else {
+                out.push('=');
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod reply_tests {
+    use super::*;
+
+    #[test]
+    fn base64_matches_the_standard_vectors() {
+        assert_eq!(base64(b""), "");
+        assert_eq!(base64(b"f"), "Zg==");
+        assert_eq!(base64(b"fo"), "Zm8=");
+        assert_eq!(base64(b"foo"), "Zm9v");
+        assert_eq!(base64(b"foobar"), "Zm9vYmFy");
+    }
+
+    #[test]
+    fn a_block_is_whole_only_when_its_declared_bytes_are_in() {
+        use apkaudio_visa::instrument::{block_len, reply_complete};
+        assert_eq!(block_len(b"#15hello"), Some(8));
+        assert!(reply_complete(b"#15he\nlo"));      // a newline inside is payload
+        assert!(!reply_complete(b"#15he\n"));
+        assert!(!reply_complete(b"#"));              // header still arriving
+        assert!(reply_complete(b"+1.0E+00\n"));
+        assert_eq!(payload_len(b"#15hello"), 5);
+        assert_eq!(sniff_format(b"BM\x00"), "bmp");
+    }
 }
 
 #[cfg(test)]
@@ -1166,7 +963,8 @@ mod heartbeat_tests {
         // A small bench keeps the configured pace.
         assert_eq!(heartbeat_pause(20, 5), std::time::Duration::from_secs(20));
         // Every size up to what one probe ceiling allows fits inside the TTL.
-        for devices in 1..=((ttl / (PROBE_CEILING_SECS + 1)) as usize) {
+        let ceiling_secs = probe_ceiling().as_secs_f64().ceil() as u64;
+        for devices in 1..=((ttl / (ceiling_secs + 1)) as usize) {
             let pause = heartbeat_pause(20, devices);
             assert!(rotation_fits(pause, devices),
                     "{devices} devices at {pause:?} per tick overruns {ttl}s");
@@ -1177,96 +975,5 @@ mod heartbeat_tests {
         // A bench too big for one probe per tick is reported, not hidden: the
         // unvisited ones are demoted by the stale sweep.
         assert!(!rotation_fits(heartbeat_pause(20, 500), 500));
-    }
-}
-
-/// PLAN-3317.01's follow-up, for VISA: a broker that has gone away must not
-/// park the runtime the HTTP server shares.
-#[cfg(test)]
-mod outage_tests {
-    use super::{off_the_worker, scan_log, send_state};
-    use std::time::{Duration, Instant};
-
-    /// A client whose `Connection` nobody drives — exactly the state of the
-    /// queue while the drain thread sleeps in `broker_backoff`. Capacity 10,
-    /// as the scan, the heartbeat and the write daemon each use. The
-    /// `Connection` owns a runtime of its own, which may not be dropped inside
-    /// an async context, so it lives on a plain thread until the returned
-    /// sender is used or dropped — and then its channel closes.
-    fn stalled_client() -> (rumqttc::Client, std::sync::mpsc::Sender<()>) {
-        let options = rumqttc::MqttOptions::new("visa-outage-test", "127.0.0.1", 9);
-        let (client, connection) = rumqttc::Client::new(options, 10);
-        let (close, closed) = std::sync::mpsc::channel::<()>();
-        std::thread::spawn(move || {
-            let _ = closed.recv();
-            drop(connection);
-        });
-        (client, close)
-    }
-
-    /// ONE worker, so the defect has nowhere to hide: a parked worker is the
-    /// whole runtime, and the probe below never runs.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
-    async fn a_full_queue_never_parks_the_runtime_worker() {
-        let (client, close) = stalled_client();
-        // The scan's shape: a tokio task publishing retained documents, far
-        // past the queue's 10.
-        let scan = tokio::spawn(async move {
-            let mut queued = 0usize;
-            for n in 0..1_000 {
-                if send_state(&client, format!("APK.audio/test/{n}"), true, b"{}".to_vec()) {
-                    queued += 1;
-                }
-            }
-            queued
-        });
-        // The HTTP server's shape: any other task on the same runtime. With
-        // the blocking `publish` it would have waited behind the scan's worker
-        // once the scan parked; with `block_in_place` it is handed on.
-        for _ in 0..5 {
-            let asked = Instant::now();
-            let probe = tokio::spawn(async { tokio::task::yield_now().await });
-            // Polled from this (non-worker) thread, so the deadline holds even
-            // when the one worker is parked.
-            while !probe.is_finished() {
-                assert!(asked.elapsed() < Duration::from_millis(100),
-                        "another task on the runtime waited {:?} behind a full MQTT queue", asked.elapsed());
-                std::thread::sleep(Duration::from_millis(1));
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        assert!(!scan.is_finished(), "the retained sends are meant to WAIT for room, not be dropped");
-        // The broker "comes back" as a closed channel: the parked send returns
-        // and the rest fail fast rather than hang.
-        drop(close);
-        let queued = tokio::time::timeout(Duration::from_secs(5), scan)
-            .await
-            .expect("the scan task never came back after its queue went away")
-            .unwrap();
-        assert_eq!(queued, 10, "the first 10 fit the queue; nothing after the close is claimed as sent");
-    }
-
-    /// Narration is QoS 0 and droppable: a full queue costs the line, not the
-    /// scan. 1,000 lines against a dead queue return at once.
-    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-    async fn scan_narration_is_dropped_rather_than_waited_for() {
-        let (client, _close) = stalled_client();
-        let started = Instant::now();
-        for n in 0..1_000 {
-            scan_log(&client, "info", format!("line {n}"));
-        }
-        assert!(started.elapsed() < Duration::from_secs(2), "narration waited on the queue");
-    }
-
-    /// `block_in_place` panics on a current-thread runtime; the helper must
-    /// not take any caller's runtime down for being the wrong flavour.
-    #[tokio::test(flavor = "current_thread")]
-    async fn off_the_worker_runs_on_a_current_thread_runtime() {
-        assert_eq!(off_the_worker(|| 7), 7);
-    }
-
-    #[test]
-    fn off_the_worker_runs_off_any_runtime() {
-        assert_eq!(off_the_worker(|| 7), 7);
     }
 }
