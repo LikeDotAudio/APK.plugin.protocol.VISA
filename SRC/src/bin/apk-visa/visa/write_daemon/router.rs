@@ -1,0 +1,129 @@
+// Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
+// MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
+//! The reader thread: drives the daemon's `Connection` and routes each publish
+//! — Clear, Refresh, Rescan, or a `…/Write` handed to the queue.
+
+use apkaudio_bench::trigger::is_truthy as is_truthy_trigger;
+
+use super::queue::{enqueue, WriteQueue};
+use super::refresh::refresh_serial;
+use super::reply::publish_reply;
+use super::topics::{CLEAR_TOPIC, REFRESH_TOPIC, RESCAN_TOPIC};
+use crate::visa::harvest::harvest_retained_device_prefixes;
+use crate::visa::publish::wipe_device;
+
+/// Start the thread. It is the ONLY thing that empties `mqtt_client_sub`'s
+/// queue, so nothing it runs may wait on that queue (see the Clear handler).
+#[allow(clippy::too_many_arguments)]
+pub(super) fn spawn(
+    mut mqtt_connection_sub: rumqttc::Connection,
+    mqtt_client_sub: rumqttc::Client,
+    topic_to_resource: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    rescan_tx: tokio::sync::mpsc::Sender<()>,
+    daemon_host_sub: String,
+    daemon_port: u16,
+    write_queue: WriteQueue,
+) {
+    std::thread::spawn(move || {
+        for notification in mqtt_connection_sub.iter() {
+            if let Ok(rumqttc::Event::Incoming(rumqttc::Packet::Publish(publish))) = notification {
+                let topic = publish.topic.clone();
+                let payload = String::from_utf8_lossy(&publish.payload).trim().to_string();
+
+                if topic == CLEAR_TOPIC {
+                    // Same retained-vs-live rule as rescan: a retained replay at
+                    // boot must not wipe the registry.
+                    if !publish.retain && is_truthy_trigger(&payload) {
+                        println!("   🧹 [VISA MQTT] Clear requested — wiping retained device topics");
+                        // Harvest what is actually retained, then delete each by
+                        // publishing an empty retained payload. MQTT has no
+                        // delete-by-wildcard, and the in-memory map only knows
+                        // about devices this process found — anything left by an
+                        // earlier run would otherwise survive forever.
+                        // ON ITS OWN THREAD, NOT THIS ONE. This thread drives
+                        // `mqtt_connection_sub`, the only thing that empties
+                        // `mqtt_client_sub`'s queue of 10; one device is 1 + the
+                        // legacy leaves publishes, so a Clear of more than a
+                        // device or two waited here for room only this thread
+                        // could make, and the daemon hung for good — no outage
+                        // needed (PLAN-3317.01's loose end).
+                        let (client, host, map) =
+                            (mqtt_client_sub.clone(), daemon_host_sub.clone(), topic_to_resource.clone());
+                        std::thread::spawn(move || {
+                            let prefixes = harvest_retained_device_prefixes(&host, daemon_port);
+                            for prefix in &prefixes {
+                                wipe_device(&client, prefix);
+                            }
+                            map.lock().unwrap().clear();
+                            println!("   🧹 [VISA MQTT] cleared {} device(s)", prefixes.len());
+                        });
+                    }
+                    continue;
+                }
+
+                if topic == REFRESH_TOPIC {
+                    // Live presses only, like Rescan and Clear. On its own
+                    // thread: the hunt holds a port for up to a second, and
+                    // this thread is the one that drains the client's queue.
+                    if !publish.retain && payload.starts_with("ASRL") {
+                        let (client, map, rescan) =
+                            (mqtt_client_sub.clone(), topic_to_resource.clone(), rescan_tx.clone());
+                        let resource = payload.clone();
+                        std::thread::spawn(move || refresh_serial(&client, &map, &rescan, &resource));
+                    }
+                    continue;
+                }
+
+                if topic == RESCAN_TOPIC {
+                    // Retained messages are state, not commands: only a live
+                    // press triggers (the browser's settle-retained publish
+                    // and boot-time retained replay must not start scans).
+                    if !publish.retain && is_truthy_trigger(&payload) {
+                        println!("   🔁 [VISA MQTT] Rescan requested via {}", topic);
+                        let _ = rescan_tx.try_send(()); // full channel = scan already pending
+                    }
+                    continue;
+                }
+
+                if payload.is_empty() { continue; }
+
+                if let Some(topic_prefix) = topic.strip_suffix("/Write") {
+                    // An EMPTY resource is not a resource.
+                    //
+                    // Device prefixes are adopted from the retained tree at boot,
+                    // before any scan has resolved them to a VISA address, so the
+                    // map answers Some("") for a device that is known-about but
+                    // not yet connected. That passed the `if let Some` guard and
+                    // ran the command against nothing — `Executing on  -> :FREQ…`
+                    // followed by VI_ERROR_INV_RSRC_NAME, once per control the
+                    // panel published on load.
+                    //
+                    // Bounce instead: say so once, and drop it. A command sent
+                    // before the instrument is reachable has nowhere to go, and
+                    // pretending otherwise fills the log with failures that look
+                    // like instrument faults rather than a timing window.
+                    let resource = topic_to_resource
+                        .lock()
+                        .unwrap()
+                        .get(topic_prefix)
+                        .cloned()
+                        .filter(|r| !r.trim().is_empty());
+                    if resource.is_none() {
+                        println!("   ↩️  [VISA MQTT] no connected resource for {topic_prefix} — bounced: {payload}");
+                        // Said, not just logged: whoever sent it is waiting.
+                        publish_reply(&mqtt_client_sub, topic_prefix, "", &payload,
+                                      Err("bounced: no connected resource for this device right now"));
+                    }
+                    if let Some(resource_name) = resource {
+                        // Hand off and go straight back to reading the socket —
+                        // see `worker` for why this must not run inline.
+                        let (lock, cvar) = &*write_queue;
+                        let mut q = lock.lock().unwrap();
+                        enqueue(&mut q, topic_prefix, resource_name, payload.clone());
+                        cvar.notify_one();
+                    }
+                }
+            }
+        }
+    });
+}

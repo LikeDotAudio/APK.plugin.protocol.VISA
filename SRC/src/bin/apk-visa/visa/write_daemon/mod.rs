@@ -1,0 +1,81 @@
+// Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
+// MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
+//! The VISA write daemon: live SCPI over `…/Write`, answered on `/Reply`, plus
+//! the Rescan / Clear / Refresh triggers. Owns one MQTT client; a router thread
+//! reads it and a worker thread talks to the instruments.
+
+mod diagnose;
+mod queue;
+mod refresh;
+mod reply;
+mod router;
+mod topics;
+mod worker;
+
+use apkaudio_visa::settings::settings;
+
+use topics::{CLEAR_TOPIC, REFRESH_TOPIC, RESCAN_TOPIC};
+
+/// VISA Write daemon + rescan listener. Owns its own MQTT connection on a
+/// dedicated OS thread (rumqttc sync iter blocks). `topic_to_resource` is
+/// shared with the scan loop, which swaps in a fresh mapping per scan;
+/// a non-retained truthy publish on .../Device/Rescan signals that loop.
+pub(crate) fn spawn_visa_write_daemon(
+    topic_to_resource: std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    rescan_tx: tokio::sync::mpsc::Sender<()>,
+    daemon_host: String,
+    daemon_port: u16,
+) {
+    println!("🚀 [VISA AGENT] Starting MQTT Daemon for live SCPI commands + rescan/clear triggers...");
+    let mut mqttoptions_sub = rumqttc::MqttOptions::new("apkaudio-visa-daemon", &daemon_host, daemon_port);
+    mqttoptions_sub.set_keep_alive(std::time::Duration::from_secs(30));
+    if let Some((username, password)) = apkaudio_contracts::broker_auth::credentials() {
+        mqttoptions_sub.set_credentials(username, password);
+    }
+    // An instrument reply can be far larger than a control value. One N9340B
+    // trace is 461 samples — roughly 8 KB of text — and asking for all four
+    // plus the span returns about 31 KB. rumqttc's default packet limit is
+    // 10 KB, so those publishes were dropped on send: the query ran, the
+    // instrument answered, and nothing ever appeared on the bus. Matches the
+    // 256 MB the KOMAND agent already allows on its side.
+    mqttoptions_sub.set_max_packet_size(settings().mqtt_max_packet_bytes, settings().mqtt_max_packet_bytes);
+    let (mqtt_client_sub, mqtt_connection_sub) = rumqttc::Client::new(mqttoptions_sub, 10);
+
+    // THERE IS A SECOND CONSUMER OF THIS EXACT FILTER, AND IT IS NOT REACHED.
+    //
+    // `apkaudio-visa`'s own `mqtt/logic_mqtt_listen.rs:165-216` serves the same
+    // `…/+/+/+/Write` shape and reads a DIFFERENT payload: it unwraps
+    // `{correlation_id, command}`, executes only the command, and echoes
+    // `{correlation_id, result}` back on `/Read`. This consumer sends the whole
+    // `{correlation_id, result}` back on `/Read`. This consumer sends the whole
+    // payload to the instrument (`instrument::write_bytes` in `worker.rs`), so
+    // that envelope would go out as SCPI — the two are not interchangeable and
+    // neither file named the other until PLAN-273.01.
+    //
+    // Reachability is the asymmetry: that arm is only entered through
+    // `start_mqtt_daemon`, a `#[pyfunction]` behind the `python` feature, whose
+    // one caller was `Test/visa_tester.py` (deleted with the Python probe).
+    // This thread is started by `apk-visa`. So there is one contract on the
+    // wire today and two written down, and WHICH ONE IS THE CONTRACT IS AN OPEN
+    // DECISION, not an oversight.
+    //
+    // If the id is brought here: `/Reply` (`reply::publish_reply`) is the
+    // surface for it — it is unretained and already carries `command`, `raw`
+    // and `resource` — and the write queue must be read first.
+    // `queue::enqueue` drops a pending query whose payload is byte-identical
+    // and drops superseded non-query writes, so a timeout cannot tell "no
+    // answer" from "never asked", and an id in the payload changes what those
+    // two rules collapse.
+    let _ = mqtt_client_sub.subscribe("APK.audio/System/Protocols/visa/Device/+/+/+/Write", rumqttc::QoS::AtLeastOnce);
+    let _ = mqtt_client_sub.subscribe(RESCAN_TOPIC, rumqttc::QoS::AtLeastOnce);
+    let _ = mqtt_client_sub.subscribe(CLEAR_TOPIC, rumqttc::QoS::AtLeastOnce);
+    let _ = mqtt_client_sub.subscribe(REFRESH_TOPIC, rumqttc::QoS::AtLeastOnce);
+
+    // The queue between the two threads: see `queue` for what it drops.
+    let write_queue: queue::WriteQueue =
+        std::sync::Arc::new((std::sync::Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new()));
+
+    worker::spawn(write_queue.clone(), mqtt_client_sub.clone(), rescan_tx.clone());
+    router::spawn(mqtt_connection_sub, mqtt_client_sub, topic_to_resource, rescan_tx,
+                  daemon_host, daemon_port, write_queue);
+}

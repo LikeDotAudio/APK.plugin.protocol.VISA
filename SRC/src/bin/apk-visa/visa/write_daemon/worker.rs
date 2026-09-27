@@ -1,0 +1,143 @@
+// Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
+// MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
+//! The worker thread: execute one queued write or query on its instrument,
+//! publish `/Read`, clear `/Write`, and always answer on `/Reply`.
+
+use apkaudio_visa::settings::settings;
+
+use super::diagnose::diagnose_failure;
+use super::queue::WriteQueue;
+use super::reply::{publish_reply, publish_reply_with, Answer};
+use crate::visa::publish::publish_patch;
+
+/// Instrument writes run on their OWN thread — see `queue` for why, and for
+/// what the queue drops before a job gets here.
+pub(super) fn spawn(
+    write_queue: WriteQueue,
+    mqtt_client_worker: rumqttc::Client,
+    rescan_tx_worker: tokio::sync::mpsc::Sender<()>,
+) {
+    std::thread::spawn(move || {
+        let (lock, cvar) = &*write_queue;
+        // Failures IN A ROW, per resource. Any success zeroes it. Lives
+        // here because this thread is the only one that talks to them.
+        let mut failures: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
+        loop {
+            let job = {
+                let mut q = lock.lock().unwrap();
+                while q.is_empty() {
+                    q = cvar.wait(q).unwrap();
+                }
+                q.pop_front()
+            };
+            let Some((topic_prefix, resource_name, payload)) = job else { continue };
+
+            println!("   📡 [VISA MQTT] Executing on {} -> {}", resource_name, payload);
+
+            // Hard Reset trigger: executing *RST / RESET explicitly requests an immediate re-discovery pass
+            if payload.contains("*RST") || payload.to_uppercase().contains("RESET") {
+                println!("   🔥 [VISA MQTT] Hard Reset requested on {}. Triggering immediate re-discovery...", resource_name);
+                let _ = rescan_tx_worker.try_send(());
+            }
+
+            // NO INTERPRETER, SO NOTHING TO ESCAPE INTO. The command used to
+            // go to `python3 -c` — first spliced into the script source
+            // with `payload.replace("'", "\\'")`, which is not an escape
+            // (a payload ending in a backslash broke out into executable
+            // code: remote code execution off MQTT), then as argv. It is
+            // now bytes on the instrument's link and nothing else reads it.
+            // EVERY OUTCOME IS SAID ON `/Reply`, failures included. A failure
+            // used to go to this log and nowhere else, so whoever asked
+            // could not tell "still working" from "gave up" and had to put
+            // a clock on it. Now the one who asked blocks on its answer and
+            // the answer always comes: the reply, or the error that ended it.
+            let raw = match apkaudio_visa::instrument::write_bytes(&resource_name, &payload, settings()) {
+                Ok(raw) => raw,
+                // A failure is not a reading.
+                //
+                // The Python helper reported faults on stdout like any other
+                // answer, so an error string was indistinguishable from a
+                // measurement to everything downstream. Publishing it
+                // landed `Reading/bandwidth_settings/resolution = ERROR: … Hz`
+                // on a RETAINED topic — a listener would unit-convert it, and
+                // it would sit there until the next successful query
+                // replaced it. Which never comes, if the instrument stays
+                // unreachable. So `/Read` is left alone and only `/Reply`,
+                // which is an event and not state, carries it.
+                Err(why) => {
+                    eprintln!("      ⚠️ [VISA MQTT] {} -> ERROR: {}", resource_name, why);
+                    let in_row = failures.entry(resource_name.clone()).or_insert(0);
+                    *in_row += 1;
+                    let d = diagnose_failure(&resource_name, &payload, *in_row, settings());
+                    if d.cleared {
+                        // A clean slate: the next failure counts from one,
+                        // and clears again only after as many more.
+                        *in_row = 0;
+                    }
+                    let said = format!("{why} — {}", d.reason);
+                    eprintln!("      🔎 [VISA MQTT] {} -> {}", resource_name, d.reason);
+                    publish_reply_with(&mqtt_client_worker, &topic_prefix, &resource_name, &payload,
+                                       Err(&said), &d.fields());
+                    // The same drained queue the heartbeat's check-in
+                    // writes, on the same field, so the device's document
+                    // says what its last refusal was.
+                    if let Ok(queue) = &d.queue {
+                        if !queue.is_empty() {
+                            publish_patch(&mqtt_client_worker, &topic_prefix, &[(
+                                "error",
+                                apkaudio_visa::pyvisa_wrapper::render_error_queue(queue).into(),
+                            )]);
+                        }
+                    }
+                    continue;
+                }
+            };
+            failures.remove(&resource_name);
+            if payload.contains('?') {
+                // A definite-length block (trailing terminator allowed) whose
+                // payload is NOT text: a picture, BYTE/WORD waveform data.
+                // A block of ASCII numbers stays a text reply — readable, and
+                // lossless through `decode_reply` because it is all printable ASCII.
+                let whole = apkaudio_visa::instrument::block_len(&raw)
+                    .filter(|n| *n <= raw.len() && raw[*n..].iter().all(u8::is_ascii_whitespace));
+                let raw = match whole { Some(n) => raw[..n].to_vec(), None => raw };
+                let block = whole.is_some()
+                    && !raw.iter().all(|b| b.is_ascii_graphic() || b.is_ascii_whitespace());
+                if block {
+                    println!("      ⮜ [VISA MQTT] {} response -> binary block, {} bytes", resource_name, raw.len());
+                }
+                let out_str = if block { String::new() } else { apkaudio_visa::vxi11::decode_reply(&raw) };
+                if !block {
+                    println!("      ⮜ [VISA MQTT] {} response -> {}", resource_name, out_str);
+                }
+                // A block goes to `/Read` as its bytes, NOT retained: a
+                // screen image is an answer to one question, and a retained
+                // copy would be replayed to every subscriber that ever joins.
+                let read_topic = format!("{}/Read", topic_prefix);
+                let _ = if block {
+                    mqtt_client_worker.publish(read_topic, rumqttc::QoS::AtLeastOnce, false, raw.clone())
+                } else {
+                    mqtt_client_worker.publish(read_topic, rumqttc::QoS::AtLeastOnce, true, out_str.as_bytes())
+                };
+
+                // Say WHICH QUESTION this answers.
+                //
+                // `/Read` carries a bare string, so a reply cannot be
+                // told from any other reply on the same device: the
+                // heartbeat's `*IDN?` lands on the same topic as a
+                // frequency query and overwrites it. Nothing downstream
+                // can decompose a compound answer it cannot attribute.
+                // Pairing the query with its answer here is what lets
+                // KOMAND look the command up and publish each field as its
+                // own reading. Non-retained: this is an event about one
+                // exchange, while the readings it produces are state.
+                publish_reply(&mqtt_client_worker, &topic_prefix, &resource_name, &payload,
+                              Ok(if block { Answer::Block(&raw) } else { Answer::Text(&out_str) }));
+                let write_topic = format!("{}/Write", topic_prefix);
+                let _ = mqtt_client_worker.publish(write_topic, rumqttc::QoS::AtLeastOnce, true, "");
+            } else {
+                publish_reply(&mqtt_client_worker, &topic_prefix, &resource_name, &payload, Ok(Answer::Done));
+            }
+        }
+    });
+}
