@@ -3,9 +3,12 @@
 //! A sweep is a clean slate of trust: every document this process holds loses
 //! its presence before the sweep, and earns it back only by answering.
 
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
 /// Withdraw trust from every document in `prefixes` this process holds,
 /// handing each changed payload to `publish`. Returns how many changed.
-pub(crate) fn distrust_all(prefixes: &[String], mut publish: impl FnMut(&str, String)) -> usize {
+pub(super) fn distrust_all(prefixes: &[String], mut publish: impl FnMut(&str, String)) -> usize {
     let mut changed = 0;
     for prefix in prefixes {
         if let Some(payload) = apkaudio_bench::device_doc::distrust(prefix) {
@@ -14,6 +17,40 @@ pub(crate) fn distrust_all(prefixes: &[String], mut publish: impl FnMut(&str, St
         }
     }
     changed
+}
+
+/// A SWEEP IS A CLEAN SLATE OF TRUST. On a pass a live Rescan asked
+/// for (and the boot pass), every document published before loses its
+/// presence NOW — connected 0, reachable 0, status `stale`, its
+/// `verified_at` untouched — and gets it back only by answering `*IDN?`
+/// as itself during this sweep. The remembered resources are
+/// still tried first: as hints of where to look, never as evidence.
+///
+/// Nothing is wiped here any more. A document the sweep does not
+/// republish is wiped when the sweep ends (see `settle`), so
+/// devices that moved category or disappeared still do not linger —
+/// they are just not deleted before anyone knows whether they are there.
+pub(super) fn demote_before_sweep(
+    mqtt_client: &rumqttc::Client,
+    topic_to_resource: &Arc<Mutex<HashMap<String, String>>>,
+    clean_slate: bool,
+) {
+    let old_prefixes: Vec<String> =
+        topic_to_resource.lock().unwrap().keys().cloned().collect();
+    if clean_slate {
+        let demoted = distrust_all(&old_prefixes, |prefix, payload| {
+            crate::visa::send_state(mqtt_client, prefix.to_string(), true, payload.into_bytes());
+        });
+        if demoted > 0 {
+            println!("   ⏳ [VISA AGENT] sweep is a clean slate — {demoted} device(s) stale until they answer as themselves");
+        }
+    }
+    // The Discovery documents do NOT go with them (PLAN-3318.01). They
+    // used to be retracted here and rewritten by the sweep — a
+    // clear-and-rewrite of every instrument every five minutes, which
+    // the capture recorded as history. They are presence now: an
+    // instrument that has been unplugged goes offline on the tracker's
+    // clock, and one still there writes nothing.
 }
 
 #[cfg(test)]
