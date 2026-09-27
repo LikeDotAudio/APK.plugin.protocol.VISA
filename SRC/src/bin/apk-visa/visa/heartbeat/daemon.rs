@@ -1,36 +1,14 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! The VISA background services: liveness heartbeat, and the write daemon.
-//!
-//! Split out of the orchestrator's `main.rs` for WP-18 / PLAN-45.02, and out of
-//! the orchestrator altogether for PLAN-3316.01 step 6.6: it is `apk-visa`'s now.
-//!
-//! Both own a MQTT client of their own and are spawned once from `visa_scan`. The
-//! heartbeat's contract is the important one and it is a hard-won constraint:
-//! it probes with a REAL VXI-11 link, never a bare connect, because knocking on
-//! the VXI-11 RPC portmapper wedged this bench's LAN-GPIB gateways until they
-//! were power-cycled. See `spawn_visa_heartbeat`'s own docs.
+//! The heartbeat task: one real `*IDN?` probe per tick, the stale sweep over
+//! every device, and the verdict turned into a document patch.
 
-use apkaudio_visa::settings::settings;
-
-mod harvest;
-mod narration;
-mod probe;
-mod publish;
-mod sighting;
-#[cfg(test)]
-mod test_support;
-mod write_daemon;
-
-pub(crate) use harvest::harvest_retained_documents;
-pub(crate) use narration::{scan_log, set_scan_state};
-pub(crate) use probe::probe_idn_by_host;
-use probe::run_visa_probe;
-use publish::publish_patch;
-pub(crate) use publish::{send_state, wipe_device, wipe_legacy_leaves};
-pub(crate) use sighting::visa_sighting;
-pub(crate) use write_daemon::spawn_visa_write_daemon;
-
+use super::pacing::{heartbeat_pause, rotation_fits};
+use super::verdict::{heartbeat_verdict, HeartbeatVerdict};
+use crate::visa::narration::scan_log;
+use crate::visa::probe::run_visa_probe;
+use crate::visa::publish::publish_patch;
+use crate::visa::sighting::visa_sighting;
 
 /// Seconds between heartbeat probes. `APKAUDIO_VISA_HEARTBEAT_SECS=0` disables it.
 ///
@@ -192,12 +170,12 @@ pub(crate) fn spawn_visa_heartbeat(
                         .map(|(h, _)| vec![h])
                         .unwrap_or_default();
                     let listings = apkaudio_visa::scanner::gateway_listings(&hosts);
-                    super::visa_scan::declared_presence(&probe_for, &listings)
+                    crate::visa_scan::declared_presence(&probe_for, &listings)
                 })
                 .await
-                .unwrap_or(super::visa_scan::DeclaredPresence::Absent);
+                .unwrap_or(crate::visa_scan::DeclaredPresence::Absent);
                 let fields: Vec<(&str, serde_json::Value)> =
-                    super::visa_scan::declared_fields(presence, device_doc::now_secs())
+                    crate::visa_scan::declared_fields(presence, device_doc::now_secs())
                         .into_iter()
                         .map(|(k, v)| (k, if v.is_empty() { serde_json::Value::Null } else { json!(v) }))
                         .collect();
@@ -268,152 +246,4 @@ pub(crate) fn spawn_visa_heartbeat(
             }
         }
     });
-}
-
-
-/// The longest one probe can hold its lane: its deadline plus the teardown
-/// allowed past it (`instrument::probe_ceiling`, from config.ini).
-fn probe_ceiling() -> std::time::Duration {
-    apkaudio_visa::instrument::probe_ceiling(settings())
-}
-
-/// Headroom kept under the TTL, so a rotation that runs a little long (a probe
-/// that sat out its ceiling) still lands inside the window.
-const ROTATION_MARGIN_SECS: u64 = 60;
-
-/// The pause before the next heartbeat probe, for a bench of `devices`.
-///
-/// The configured interval, unless that would let the rotation outrun the trust
-/// window: `devices × (pause + probe ceiling)` must stay inside
-/// `VERIFIED_TTL_SECS − ROTATION_MARGIN_SECS`. Floored at half a second — below
-/// that the gateways are the bottleneck, and [`rotation_fits`] says so.
-pub(crate) fn heartbeat_pause(configured_secs: u64, devices: usize) -> std::time::Duration {
-    let configured_ms = configured_secs.saturating_mul(1000);
-    if devices == 0 {
-        return std::time::Duration::from_millis(configured_ms);
-    }
-    let budget_ms = (apkaudio_bench::device_doc::VERIFIED_TTL_SECS - ROTATION_MARGIN_SECS) * 1000
-        / devices as u64;
-    let ceiling_ms = u64::try_from(probe_ceiling().as_millis()).unwrap_or(u64::MAX);
-    let pause_ms = budget_ms.saturating_sub(ceiling_ms).max(500);
-    std::time::Duration::from_millis(pause_ms.min(configured_ms))
-}
-
-/// Can one full rotation at this pause visit every device inside the TTL, even
-/// when every probe sits out its ceiling?
-pub(crate) fn rotation_fits(pause: std::time::Duration, devices: usize) -> bool {
-    let per_device = pause + probe_ceiling();
-    per_device * devices as u32
-        <= std::time::Duration::from_secs(apkaudio_bench::device_doc::VERIFIED_TTL_SECS)
-}
-
-/// What one heartbeat probe proved.
-#[derive(Debug, PartialEq)]
-pub(crate) enum HeartbeatVerdict {
-    /// The instrument recorded here answered, as itself.
-    Verified,
-    /// Nothing identifiable answered (timeout, error, no document to compare).
-    Silent,
-    /// Something answered — and it is a different instrument (its `*IDN?`).
-    Impostor(String),
-}
-
-/// Judge one probe answer against the document it is meant to confirm.
-///
-/// Pure, so the rule is testable: presence is `*IDN?` answering at the
-/// resource NOW as the instrument the document names. With no document there is
-/// nothing to be the same AS, so nothing is verified.
-pub(crate) fn heartbeat_verdict(
-    doc: Option<&serde_json::Map<String, serde_json::Value>>,
-    answer: Option<&serde_json::Value>,
-) -> HeartbeatVerdict {
-    let Some(answer) = answer else { return HeartbeatVerdict::Silent };
-    if answer.get("error").is_some() {
-        return HeartbeatVerdict::Silent;
-    }
-    let raw = answer.get("raw_idn").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let Some(doc) = doc else { return HeartbeatVerdict::Silent };
-    if apkaudio_bench::device_doc::same_instrument(doc, answer) {
-        HeartbeatVerdict::Verified
-    } else if raw.is_empty() {
-        HeartbeatVerdict::Silent
-    } else {
-        HeartbeatVerdict::Impostor(raw)
-    }
-}
-
-#[cfg(test)]
-mod heartbeat_tests {
-    use super::*;
-    use serde_json::json;
-
-    fn doc(make: &str, model: &str, serial: &str) -> serde_json::Map<String, serde_json::Value> {
-        apkaudio_bench::device_doc::from_pairs([
-            ("manufacturer", make.to_string()),
-            ("model", model.to_string()),
-            ("serial", serial.to_string()),
-            ("resource", "TCPIP::44.44.44.155::INSTR".to_string()),
-        ])
-    }
-
-    fn idn(make: &str, model: &str, serial: &str) -> serde_json::Value {
-        json!({"manufacturer": make, "model": model, "serial": serial,
-               "raw_idn": format!("{make},{model},{serial},1.0")})
-    }
-
-    #[test]
-    fn only_the_recorded_instrument_answering_counts_as_alive() {
-        let generator = doc("Agilent Technologies", "33210A", "MY48000299");
-        assert_eq!(
-            heartbeat_verdict(Some(&generator), Some(&idn("Agilent Technologies", "33210A", "MY48000299"))),
-            HeartbeatVerdict::Verified
-        );
-        // DHCP handed .155 to something else that also answers *IDN?.
-        assert_eq!(
-            heartbeat_verdict(Some(&generator), Some(&idn("Rigol", "DS1054Z", "DS1ZA0000"))),
-            HeartbeatVerdict::Impostor("Rigol,DS1054Z,DS1ZA0000,1.0".into())
-        );
-        // Same model, another box.
-        assert!(matches!(
-            heartbeat_verdict(Some(&generator), Some(&idn("Agilent Technologies", "33210A", "MY00000001"))),
-            HeartbeatVerdict::Impostor(_)
-        ));
-        // Nothing, an error, or no document to compare with: never alive.
-        assert_eq!(heartbeat_verdict(Some(&generator), None), HeartbeatVerdict::Silent);
-        assert_eq!(heartbeat_verdict(Some(&generator), Some(&json!({"error": "VI_ERROR_TMO"}))),
-                   HeartbeatVerdict::Silent);
-        assert_eq!(heartbeat_verdict(None, Some(&idn("Agilent Technologies", "33210A", "MY48000299"))),
-                   HeartbeatVerdict::Silent);
-    }
-
-    #[test]
-    fn a_serial_less_meter_is_verified_on_make_and_model() {
-        let meter = doc("HEWLETT-PACKARD", "34401A", "0");
-        assert_eq!(heartbeat_verdict(Some(&meter), Some(&idn("HEWLETT-PACKARD", "34401A", "0"))),
-                   HeartbeatVerdict::Verified);
-        assert!(matches!(
-            heartbeat_verdict(Some(&meter), Some(&idn("HEWLETT-PACKARD", "3478A", "0"))),
-            HeartbeatVerdict::Impostor(_)
-        ));
-    }
-
-    #[test]
-    fn the_rotation_re_verifies_every_device_inside_the_ttl() {
-        let ttl = apkaudio_bench::device_doc::VERIFIED_TTL_SECS;
-        // A small bench keeps the configured pace.
-        assert_eq!(heartbeat_pause(20, 5), std::time::Duration::from_secs(20));
-        // Every size up to what one probe ceiling allows fits inside the TTL.
-        let ceiling_secs = probe_ceiling().as_secs_f64().ceil() as u64;
-        for devices in 1..=((ttl / (ceiling_secs + 1)) as usize) {
-            let pause = heartbeat_pause(20, devices);
-            assert!(rotation_fits(pause, devices),
-                    "{devices} devices at {pause:?} per tick overruns {ttl}s");
-        }
-        // 24 instruments at the old fixed 20 s was 8 minutes a rotation.
-        assert!(!rotation_fits(std::time::Duration::from_secs(20), 24));
-        assert!(rotation_fits(heartbeat_pause(20, 24), 24));
-        // A bench too big for one probe per tick is reported, not hidden: the
-        // unvisited ones are demoted by the stale sweep.
-        assert!(!rotation_fits(heartbeat_pause(20, 500), 500));
-    }
 }
