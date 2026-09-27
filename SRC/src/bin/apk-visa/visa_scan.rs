@@ -16,7 +16,13 @@
 //! `root` below is the INSTRUMENT LIBRARY (the declared sheets), not a
 //! repository root: this process reads nothing else from disk.
 
+mod pass;
+mod wait;
+
 use std::path::PathBuf;
+
+pub(crate) use pass::{declared_fields, declared_presence, distrust_all, DeclaredPresence};
+use wait::visa_scan_interval_secs;
 
 use super::visa::{harvest_retained_documents, probe_idn_by_host, scan_log,
                   set_scan_state, spawn_visa_heartbeat, spawn_visa_write_daemon};
@@ -30,13 +36,6 @@ use super::visa::{harvest_retained_documents, probe_idn_by_host, scan_log,
 /// now holds.
 const PRESENCE_INACTIVE_AFTER: std::time::Duration =
     std::time::Duration::from_secs(apkaudio_bench::device_doc::VERIFIED_TTL_SECS);
-
-fn visa_scan_interval_secs() -> u64 {
-    std::env::var("APKAUDIO_VISA_SCAN_INTERVAL_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(30)
-}
 
 /// Start the VISA scan loop. Returns immediately.
 pub(crate) fn spawn(root: PathBuf, mqtt_host: String, mqtt_port: u16, no_scan: bool) {
@@ -784,164 +783,4 @@ pub(crate) fn spawn(root: PathBuf, mqtt_host: String, mqtt_port: u16, no_scan: b
 
         } // end scan loop
     });
-}
-
-/// Withdraw trust from every document in `prefixes` this process holds,
-/// handing each changed payload to `publish`. Returns how many changed.
-pub(crate) fn distrust_all(prefixes: &[String], mut publish: impl FnMut(&str, String)) -> usize {
-    let mut changed = 0;
-    for prefix in prefixes {
-        if let Some(payload) = apkaudio_bench::device_doc::distrust(prefix) {
-            publish(prefix, payload);
-            changed += 1;
-        }
-    }
-    changed
-}
-
-/// What can be known, NOW, about an instrument that never answers a query.
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub(crate) enum DeclaredPresence {
-    /// Its gateway answered its bus-find page and listed this address.
-    Listed,
-    /// Its gateway answered its bus-find page, and this address was not listed.
-    ///
-    /// THIS IS THE BEST EVIDENCE THERE IS for a listen-only unit, and it is
-    /// weaker than an answer. The HP 3235 takes commands and replies to none, so
-    /// it does not answer the gateway's find either and is never listed. That
-    /// the gateway in front of it is alive is all anything can observe; it is
-    /// published as present on that evidence, and says so in `evidence`.
-    GatewayOnly,
-    /// No gateway answered (or the resource is not behind one, so there is no
-    /// one to ask). Not present.
-    Absent,
-}
-
-impl DeclaredPresence {
-    pub(crate) fn is_present(self) -> bool {
-        !matches!(self, DeclaredPresence::Absent)
-    }
-
-    pub(crate) fn describe(self) -> &'static str {
-        match self {
-            DeclaredPresence::Listed => "listed on its gateway's bus find",
-            DeclaredPresence::GatewayOnly => "gateway present now (a listen-only unit is never listed)",
-            DeclaredPresence::Absent => "its gateway did not answer — unreachable",
-        }
-    }
-}
-
-/// Judge a declared resource against this pass's gateway listings (host ->
-/// `Some(bus find)` for a gateway, `None` for a host that is not one).
-pub(crate) fn declared_presence(
-    resource: &str,
-    listings: &std::collections::HashMap<String, Option<Vec<String>>>,
-) -> DeclaredPresence {
-    let Some((host, device)) = apkaudio_visa::scanner::gpib_behind_gateway(resource) else {
-        return DeclaredPresence::Absent;
-    };
-    match listings.get(&host) {
-        Some(Some(listed)) if listed.iter().any(|l| l.eq_ignore_ascii_case(&device)) => {
-            DeclaredPresence::Listed
-        }
-        Some(Some(_)) => DeclaredPresence::GatewayOnly,
-        _ => DeclaredPresence::Absent,
-    }
-}
-
-/// The presence half of a declared instrument's document.
-///
-/// Present: connected/reachable 1, `verified_at` now, and the evidence named.
-/// Absent: connected/reachable 0, status `unreachable`, no `verified_at` — an
-/// empty value is dropped by `device_doc`, so the key is absent.
-pub(crate) fn declared_fields(presence: DeclaredPresence, now: u64) -> Vec<(&'static str, String)> {
-    if presence.is_present() {
-        vec![
-            ("status", "declared".to_string()),
-            ("connected", "1".to_string()),
-            ("reachable", "1".to_string()),
-            ("evidence", presence.describe().to_string()),
-            (apkaudio_bench::device_doc::VERIFIED_AT, now.to_string()),
-            ("last_online", apkaudio_contracts::presence::ONLINE_NOW.to_string()),
-            ("online_since", now.to_string()),
-        ]
-    } else {
-        vec![
-            ("status", "unreachable".to_string()),
-            ("connected", "0".to_string()),
-            ("reachable", "0".to_string()),
-            ("evidence", presence.describe().to_string()),
-            (apkaudio_bench::device_doc::VERIFIED_AT, String::new()),
-            ("last_online", String::new()),
-            ("online_since", String::new()),
-        ]
-    }
-}
-
-#[cfg(test)]
-mod trust_tests {
-    use super::*;
-    use std::collections::HashMap;
-
-    fn listings(gateway_up: bool) -> HashMap<String, Option<Vec<String>>> {
-        let mut m = HashMap::new();
-        m.insert("44.44.44.222".to_string(),
-                 gateway_up.then(|| vec!["gpib7,5".to_string(), "gpib7,6".to_string()]));
-        m
-    }
-
-    #[test]
-    fn a_rescan_leaves_nothing_trusted_until_it_answers_again() {
-        use apkaudio_bench::device_doc::{from_pairs, parse, put, text};
-        let a = "test/sweep/Generator/33210A/Dev0".to_string();
-        let b = "test/sweep/DMM/34401A/Dev0".to_string();
-        put(&a, from_pairs([("model", "33210A".into()), ("connected", "1".into()),
-                            ("reachable", "1".into()), ("verified_at", "1000".into())]));
-        put(&b, from_pairs([("model", "34401A".into()), ("connected", "1".into()),
-                            ("reachable", "1".into()), ("verified_at", "2000".into())]));
-        let mut published = Vec::new();
-        let n = distrust_all(&[a.clone(), b.clone(), "test/sweep/never".into()],
-                             |p, payload| published.push((p.to_string(), payload)));
-        assert_eq!(n, 2);
-        for (prefix, payload) in &published {
-            let doc = parse(payload.as_bytes()).unwrap();
-            assert_eq!(text(&doc, "connected"), "0", "{prefix}");
-            assert_eq!(text(&doc, "reachable"), "0", "{prefix}");
-            assert_eq!(text(&doc, "status"), "stale", "{prefix}");
-        }
-        let doc_a = parse(published[0].1.as_bytes()).unwrap();
-        assert_eq!(text(&doc_a, "verified_at"), "1000", "the last proof's age stays visible");
-    }
-
-    #[test]
-    fn a_declared_instrument_is_present_only_while_its_gateway_is() {
-        let r3235 = "TCPIP::44.44.44.222::gpib7,10::INSTR";
-        assert_eq!(declared_presence(r3235, &listings(true)), DeclaredPresence::GatewayOnly);
-        assert_eq!(declared_presence("TCPIP::44.44.44.222::gpib7,5::INSTR", &listings(true)),
-                   DeclaredPresence::Listed);
-        assert_eq!(declared_presence(r3235, &listings(false)), DeclaredPresence::Absent);
-        // Nobody asked about that host this pass: not present.
-        assert_eq!(declared_presence(r3235, &HashMap::new()), DeclaredPresence::Absent);
-        // Not behind a gateway: there is nothing to ask.
-        assert_eq!(declared_presence("TCPIP::44.44.44.9::INSTR", &listings(true)),
-                   DeclaredPresence::Absent);
-    }
-
-    #[test]
-    fn a_declared_document_says_what_the_gateway_said() {
-        let now = 1_700_000_000;
-        let field = |f: &[(&str, String)], k: &str| f.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone());
-        let up = declared_fields(DeclaredPresence::GatewayOnly, now);
-        assert_eq!(field(&up, "connected").as_deref(), Some("1"));
-        assert_eq!(field(&up, "verified_at"), Some(now.to_string()));
-        let down = declared_fields(DeclaredPresence::Absent, now);
-        assert_eq!(field(&down, "connected").as_deref(), Some("0"));
-        assert_eq!(field(&down, "status").as_deref(), Some("unreachable"));
-        // Through the store: an absent one carries no verification at all.
-        let payload = apkaudio_bench::device_doc::put("test/declared/Dev0",
-            apkaudio_bench::device_doc::from_pairs(down));
-        let doc = apkaudio_bench::device_doc::parse(payload.as_bytes()).unwrap();
-        assert!(!doc.contains_key("verified_at"));
-        assert!(!apkaudio_bench::device_doc::is_fresh(&doc, now));
-    }
 }
