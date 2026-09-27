@@ -21,9 +21,13 @@
 use crate::serial_hunter;
 
 /// Every serial port on this machine worth addressing, as VISA resources.
+///
+/// Serial ports, then USB instruments (USBTMC — see `crate::usbtmc`): both are
+/// local buses, found by looking at this machine rather than at the network.
 pub fn discover_local_devices() -> Vec<String> {
     serial_hunter::triage_ports()
         .into_iter()
         .map(|candidate| format!("ASRL{}::INSTR", candidate.path))
+        .chain(crate::usbtmc::discover())
         .collect()
 }

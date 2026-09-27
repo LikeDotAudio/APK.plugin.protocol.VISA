@@ -56,12 +56,11 @@ fn main() {
 
     // The same rows_for() the orchestrator calls, so what lands here is what
     // would land there — this is the point of the flag.
-    let mut counts = std::collections::HashMap::new();
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let rows = apkaudio_visa::serial_publish::rows_for(findings, &mut counts, now);
+    let rows = apkaudio_visa::serial_publish::rows_for(findings, now);
 
     let mut options = rumqttc::MqttOptions::new("apkaudio-serial-probe", "127.0.0.1", 1883);
     options.set_keep_alive(std::time::Duration::from_secs(10));

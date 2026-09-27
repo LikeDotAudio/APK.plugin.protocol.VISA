@@ -59,6 +59,15 @@ pub fn self_test(depth: Depth) -> Report {
         config_declares_module(),
     ));
 
+    // There are no defaults in code (settings.rs): a tunable missing from the
+    // compiled-in file would stop the agent at boot, and this names it first.
+    report.record(Check::from_result(
+        "config_names_every_tunable",
+        Depth::Own,
+        "config.ini carries every timeout, port and keyword the agent runs on",
+        crate::settings::Settings::from_ini(crate::settings::CONFIG_INI).map(|_| ()),
+    ));
+
     report.record(Check::from_result(
         "a_known_model_resolves_to_make_and_class",
         Depth::Own,

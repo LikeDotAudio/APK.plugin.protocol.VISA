@@ -178,21 +178,22 @@ pub fn start_mqtt_daemon(broker_ip: String, port: u16, base_topic: String) -> Py
                 // THERE IS A SECOND CONSUMER OF THIS EXACT FILTER, AND IT IS
                 // THE ONE THAT RUNS.
                 //
-                // `orchestrator/src/services/visa.rs:399` subscribes to
+                // `apk-visa`'s write daemon (`bin/apk-visa/visa.rs`, was the
+                // orchestrator's `services/visa.rs`) subscribes to
                 // `APK.audio/System/Protocols/visa/Device/+/+/+/Write` — the
                 // same shape `sub_topic` above builds — and the two disagree
                 // about what the payload IS. This arm unwraps
                 // `{correlation_id, command}` and executes only the command;
-                // that one hands the WHOLE payload to `python3` as argv
-                // (`:476-480`), so a JSON envelope arriving there is sent to
-                // the instrument as SCPI. Its reply is a `/Reply` envelope
-                // carrying `{command, raw, resource}` (`:512-525`) — the
-                // command text, never the id this arm echoes.
+                // that one sends the WHOLE payload to the instrument
+                // (`instrument::write`), so a JSON envelope arriving there is
+                // sent as SCPI. Its reply is a `/Reply` envelope carrying
+                // `{command, raw, resource}` — the command text, never the id
+                // this arm echoes.
                 //
                 // Which one is the contract is UNSETTLED — PLAN-273.01. What is
                 // settled is the reachability: `start_mqtt_daemon` below is a
-                // `#[pyfunction]`, and its only caller anywhere is
-                // `Test/visa_tester.py:119`. `Core/Cargo.toml:84` does
+                // `#[pyfunction]`, and its only caller was `Test/visa_tester.py`,
+                // deleted with the Python probe. `Core/Cargo.toml:84` does
                 // enable the `python` feature, so this code is compiled into
                 // the shipped orchestrator — it is simply never entered from
                 // it. Correct payload shape, unreachable entry point.

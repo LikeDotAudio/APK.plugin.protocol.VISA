@@ -1,0 +1,685 @@
+// Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
+// MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
+//! A VXI-11 client: ONC-RPC over TCP to an instrument's (or a LAN/GPIB
+//! gateway's) DEVICE_CORE channel, and the portmapper lookup in front of it.
+//!
+//! WHY OUR OWN AND NOT A LIBRARY'S. This is the Rust form of the client that
+//! used to be a `python3 -c` program (`VXI11_CLIENT_PY`), written because
+//! pyvisa-py left links open on the bench's E5810. Measured there: after a read
+//! times out, the gateway's LATE reply lands just as the client sends
+//! DESTROY_LINK; pyvisa-py does not match replies to requests ("wrong xid in
+//! reply 2 instead of 4"), the close fails, and the link stays OPEN on the
+//! gateway for its 7200 s LAN keepalive. The status page listed them, and a
+//! handful jammed the bus. So this client keeps four rules, and every one of
+//! them is a failure that happened:
+//!
+//!   1. EVERY REPLY IS MATCHED TO ITS REQUEST by xid; a late reply to an
+//!      earlier call is read and skipped, never taken as this call's answer.
+//!   2. THE GATEWAY GIVES UP FIRST. The io_timeout sent with each call is
+//!      shorter than this socket's own wait (`gateway_margin`), so the gateway
+//!      answers "timed out" on a socket that is still open for the teardown.
+//!   3. DESTROY_LINK ON EVERY PATH OUT — an error, a timeout, a process stop.
+//!   4. A DEADLINE, NOT A KILL. Every socket operation is bounded by the
+//!      caller's deadline, so an exchange ENDS BY CLOSING its link. The Python
+//!      child used to be SIGTERMed and then SIGKILLed at a ceiling; a child
+//!      killed mid-link left a session orphaned on the gateway.
+//!
+//! The wire constants below are the protocol (VXI-11 rev 1.0, RFC 5531, RFC
+//! 1833) and are not tunable. Everything that IS — timeouts, ports, sizes —
+//! arrives in [`crate::settings::Settings`].
+
+use std::io::{self, Read, Write};
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
+
+use crate::settings::Settings;
+
+// ── wire constants: ONC-RPC (RFC 5531) ─────────────────────────────────────
+const RPC_VERSION: u32 = 2;
+const MSG_CALL: u32 = 0;
+const MSG_REPLY: u32 = 1;
+const MSG_ACCEPTED: u32 = 0;
+const ACCEPT_SUCCESS: u32 = 0;
+const AUTH_NONE: u32 = 0;
+/// Record marking (RFC 5531 §11): the top bit of a fragment header says
+/// "last fragment"; the other 31 are its length.
+const LAST_FRAGMENT: u32 = 0x8000_0000;
+const FRAGMENT_LENGTH: u32 = 0x7FFF_FFFF;
+/// An RPC reply's header ahead of the results: xid, direction, reply_stat,
+/// verifier flavor + length, accept_stat — plus the verifier body, which RFC
+/// 5531 caps at 400 bytes. The most a reply may exceed its payload by.
+const REPLY_OVERHEAD: usize = 6 * 4 + 400;
+
+// ── wire constants: portmapper (RFC 1833) ──────────────────────────────────
+const PMAP_PROG: u32 = 100_000;
+const PMAP_VERS: u32 = 2;
+const PMAPPROC_GETPORT: u32 = 3;
+const IPPROTO_TCP: u32 = 6;
+
+// ── wire constants: VXI-11 DEVICE_CORE ─────────────────────────────────────
+const DEVICE_CORE: u32 = 395_183;
+const DEVICE_CORE_VERSION: u32 = 1;
+const CREATE_LINK: u32 = 10;
+const DEVICE_WRITE: u32 = 11;
+const DEVICE_READ: u32 = 12;
+const DEVICE_CLEAR: u32 = 15;
+const DESTROY_LINK: u32 = 23;
+/// device_write flag: this chunk ends the message (assert EOI).
+const FLAG_END: u32 = 0x08;
+/// device_read reason bits: the termination character, and END (EOI).
+const REASON_CHR: u32 = 0x02;
+const REASON_END: u32 = 0x04;
+/// device_read termChar. Sent as the Python client sent it — without the
+/// termchrset flag, so it is ignored and END is what ends a reply.
+const TERM_CHAR_LF: u32 = b'\n' as u32;
+
+/// VXI-11 Device_ErrorCode values this crate reads meaning into.
+pub mod error_code {
+    /// create_link: the device is not accessible — on the E5810 the symptom
+    /// of a stuck lock ("error creating link: 3" in pyvisa's words).
+    pub const DEVICE_NOT_ACCESSIBLE: i32 = 3;
+    /// The gateway's own io_timeout expired — it gave up first, as intended.
+    pub const IO_TIMEOUT: i32 = 15;
+    /// Device locked by another link. After an exchange times out, the E5810
+    /// keeps the abandoned link's lock for a while and refuses the next
+    /// several commands with this — `write error 11`, in a run of them.
+    pub const DEVICE_LOCKED: i32 = 11;
+    /// An I/O error on the instrument's bus (VI_ERROR_IO).
+    pub const IO_ERROR: i32 = 17;
+}
+
+// ── process stop ───────────────────────────────────────────────────────────
+//
+// What SIGTERM to the Python child used to be for. The process is asked to
+// stop (`request_stop`, from `apk-visa`'s signal handler); every exchange in
+// flight notices within `stop_poll`, abandons its current call and goes to
+// DESTROY_LINK; the handler waits for `in_flight()` to reach zero before the
+// exit. A new exchange refuses to start once stopping.
+
+static STOPPING: AtomicBool = AtomicBool::new(false);
+static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
+
+/// Ask every exchange in flight to wind down, and refuse new ones.
+pub fn request_stop() {
+    STOPPING.store(true, Ordering::SeqCst);
+}
+
+pub fn stopping() -> bool {
+    STOPPING.load(Ordering::SeqCst)
+}
+
+/// Exchanges still holding a link (or a socket) open.
+pub fn in_flight() -> usize {
+    IN_FLIGHT.load(Ordering::SeqCst)
+}
+
+/// Counts one exchange in flight for as long as it lives.
+pub struct InFlight(());
+
+impl InFlight {
+    /// `None` once the process is stopping: nothing new may open a link.
+    pub fn enter() -> Option<InFlight> {
+        IN_FLIGHT.fetch_add(1, Ordering::SeqCst);
+        if stopping() {
+            IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+            return None;
+        }
+        Some(InFlight(()))
+    }
+}
+
+impl Drop for InFlight {
+    fn drop(&mut self) {
+        IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+// ── errors ─────────────────────────────────────────────────────────────────
+
+/// Why an exchange did not produce an answer.
+#[derive(Debug)]
+pub enum Vxi11Error {
+    /// The socket failed (refused, reset, unreachable).
+    Io(io::Error),
+    /// The caller's deadline passed before the reply arrived.
+    TimedOut,
+    /// The process is stopping; the link was (or is being) destroyed.
+    Stopped,
+    /// The peer closed the connection mid-conversation.
+    Closed,
+    /// The reply was not an accepted RPC reply we could read.
+    Rpc(String),
+    /// The device answered with a VXI-11 error code.
+    Device { op: &'static str, code: i32 },
+}
+
+impl std::fmt::Display for Vxi11Error {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Vxi11Error::Io(e) => write!(f, "{e}"),
+            Vxi11Error::TimedOut => write!(f, "timed out"),
+            Vxi11Error::Stopped => write!(f, "terminated (link closed)"),
+            Vxi11Error::Closed => write!(f, "gateway closed the connection"),
+            Vxi11Error::Rpc(why) => write!(f, "rpc: {why}"),
+            Vxi11Error::Device { op, code } => write!(f, "{op} error {code}"),
+        }
+    }
+}
+
+impl std::error::Error for Vxi11Error {}
+
+impl Vxi11Error {
+    /// Is this the failure a stuck gateway lock looks like — the one the
+    /// probe answers by asking the gateway to expire its locks? pyvisa's
+    /// words were "error creating link: 3" and VI_ERROR_IO.
+    pub fn suggests_stuck_lock(&self) -> bool {
+        match self {
+            Vxi11Error::Device { op: "create_link", code } => *code == error_code::DEVICE_NOT_ACCESSIBLE,
+            Vxi11Error::Device { code, .. } => *code == error_code::IO_ERROR || *code == error_code::DEVICE_LOCKED,
+            Vxi11Error::Io(e) => matches!(
+                e.kind(),
+                io::ErrorKind::ConnectionReset | io::ErrorKind::ConnectionAborted | io::ErrorKind::BrokenPipe
+            ),
+            Vxi11Error::Closed => true,
+            _ => false,
+        }
+    }
+
+    /// Did time run out (ours, or the gateway's io_timeout)?
+    pub fn is_timeout(&self) -> bool {
+        matches!(self, Vxi11Error::TimedOut | Vxi11Error::Device { code: error_code::IO_TIMEOUT, .. })
+    }
+}
+
+fn from_io(e: io::Error) -> Vxi11Error {
+    match e.kind() {
+        io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut => Vxi11Error::TimedOut,
+        io::ErrorKind::UnexpectedEof => Vxi11Error::Closed,
+        _ => Vxi11Error::Io(e),
+    }
+}
+
+// ── XDR ────────────────────────────────────────────────────────────────────
+
+/// XDR encoding (RFC 4506): big-endian 32-bit words, opaque data padded to
+/// a multiple of four.
+#[derive(Default)]
+pub struct XdrWriter(Vec<u8>);
+
+impl XdrWriter {
+    pub fn new() -> Self {
+        XdrWriter(Vec::new())
+    }
+    pub fn u32(mut self, v: u32) -> Self {
+        self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+    pub fn i32(mut self, v: i32) -> Self {
+        self.0.extend_from_slice(&v.to_be_bytes());
+        self
+    }
+    pub fn bool(self, v: bool) -> Self {
+        self.u32(v as u32)
+    }
+    /// Variable-length opaque (and `string`): length, bytes, zero padding.
+    pub fn opaque(mut self, bytes: &[u8]) -> Self {
+        self.0.extend_from_slice(&(bytes.len() as u32).to_be_bytes());
+        self.0.extend_from_slice(bytes);
+        self.0.resize(self.0.len() + pad(bytes.len()), 0);
+        self
+    }
+    pub fn bytes(self) -> Vec<u8> {
+        self.0
+    }
+}
+
+/// Bytes of zero padding after `len` bytes of opaque data.
+fn pad(len: usize) -> usize {
+    (4 - len % 4) % 4
+}
+
+/// XDR decoding over one reply; every read is bounds-checked.
+pub struct XdrReader<'a> {
+    buf: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> XdrReader<'a> {
+    pub fn new(buf: &'a [u8]) -> Self {
+        XdrReader { buf, pos: 0 }
+    }
+    pub fn u32(&mut self) -> Result<u32, Vxi11Error> {
+        let end = self.pos + 4;
+        let word = self.buf.get(self.pos..end).ok_or_else(|| Vxi11Error::Rpc("reply too short".into()))?;
+        self.pos = end;
+        Ok(u32::from_be_bytes([word[0], word[1], word[2], word[3]]))
+    }
+    pub fn i32(&mut self) -> Result<i32, Vxi11Error> {
+        self.u32().map(|v| v as i32)
+    }
+    pub fn opaque(&mut self) -> Result<&'a [u8], Vxi11Error> {
+        let len = self.u32()? as usize;
+        let end = self.pos.checked_add(len).ok_or_else(|| Vxi11Error::Rpc("opaque length overflows".into()))?;
+        let data = self.buf.get(self.pos..end).ok_or_else(|| Vxi11Error::Rpc("opaque runs past the reply".into()))?;
+        self.pos = (end + pad(len)).min(self.buf.len());
+        Ok(data)
+    }
+    pub fn rest(&self) -> &'a [u8] {
+        &self.buf[self.pos.min(self.buf.len())..]
+    }
+}
+
+// ── ONC-RPC messages ───────────────────────────────────────────────────────
+
+/// One RPC CALL message (no record mark): header, null credentials, args.
+pub fn call_message(xid: u32, prog: u32, vers: u32, proc_: u32, args: &[u8]) -> Vec<u8> {
+    let mut body = XdrWriter::new()
+        .u32(xid)
+        .u32(MSG_CALL)
+        .u32(RPC_VERSION)
+        .u32(prog)
+        .u32(vers)
+        .u32(proc_)
+        .u32(AUTH_NONE)
+        .u32(0)
+        .u32(AUTH_NONE)
+        .u32(0)
+        .bytes();
+    body.extend_from_slice(args);
+    body
+}
+
+/// A whole message as ONE record-marked fragment, ready for a TCP stream.
+pub fn record(message: &[u8]) -> Vec<u8> {
+    let mut out = (LAST_FRAGMENT | message.len() as u32).to_be_bytes().to_vec();
+    out.extend_from_slice(message);
+    out
+}
+
+/// The xid a reply answers — read before anything else, so a late reply to
+/// an earlier call can be recognised and skipped.
+pub fn reply_xid(reply: &[u8]) -> Option<u32> {
+    XdrReader::new(reply).u32().ok()
+}
+
+/// The results of an accepted, successful RPC reply.
+pub fn reply_results(reply: &[u8]) -> Result<&[u8], Vxi11Error> {
+    let mut r = XdrReader::new(reply);
+    let _xid = r.u32()?;
+    if r.u32()? != MSG_REPLY {
+        return Err(Vxi11Error::Rpc("not a reply".into()));
+    }
+    let stat = r.u32()?;
+    if stat != MSG_ACCEPTED {
+        return Err(Vxi11Error::Rpc(format!("call denied (reply_stat {stat})")));
+    }
+    let _verifier_flavor = r.u32()?;
+    let _verifier = r.opaque()?;
+    let accept = r.u32()?;
+    if accept != ACCEPT_SUCCESS {
+        return Err(Vxi11Error::Rpc(format!("call not accepted (accept_stat {accept})")));
+    }
+    Ok(r.rest())
+}
+
+/// A per-process xid seed for UDP calls, whose replies share no connection.
+fn next_udp_xid() -> u32 {
+    static XID: AtomicU32 = AtomicU32::new(0);
+    let seed = XID.load(Ordering::Relaxed);
+    if seed == 0 {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.subsec_nanos())
+            .unwrap_or(1);
+        let _ = XID.compare_exchange(0, nanos | 1, Ordering::Relaxed, Ordering::Relaxed);
+    }
+    XID.fetch_add(1, Ordering::Relaxed)
+}
+
+// ── portmapper ─────────────────────────────────────────────────────────────
+
+/// Ask `host`'s portmapper (UDP) which TCP port DEVICE_CORE listens on.
+///
+/// `None` when nothing answered in `timeout`, the answer was not ours, or the
+/// program is not registered (port 0) — the caller then uses the configured
+/// fallback port, as the Python client did. UDP on purpose: this is the one
+/// datagram the old client sent, and a TCP connect to 111 is what wedged the
+/// gateways (see `spawn_visa_heartbeat` in `apk-visa`).
+pub fn portmapper_getport(host: &str, pm_port: u16, timeout: Duration) -> Option<u16> {
+    if timeout.is_zero() {
+        return None;
+    }
+    let target = resolve(host, pm_port)?;
+    let socket = UdpSocket::bind(if target.is_ipv4() { "0.0.0.0:0" } else { "[::]:0" }).ok()?;
+    socket.set_read_timeout(Some(timeout)).ok()?;
+    socket.set_write_timeout(Some(timeout)).ok()?;
+    let xid = next_udp_xid();
+    let args = XdrWriter::new().u32(DEVICE_CORE).u32(DEVICE_CORE_VERSION).u32(IPPROTO_TCP).u32(0).bytes();
+    socket.send_to(&call_message(xid, PMAP_PROG, PMAP_VERS, PMAPPROC_GETPORT, &args), target).ok()?;
+    let deadline = Instant::now() + timeout;
+    let mut buf = [0u8; 512];
+    loop {
+        let left = deadline.checked_duration_since(Instant::now()).filter(|d| !d.is_zero())?;
+        socket.set_read_timeout(Some(left)).ok()?;
+        let (len, from) = socket.recv_from(&mut buf).ok()?;
+        let reply = &buf[..len];
+        // A stray datagram, or the answer to someone else's question.
+        if from.ip() != target.ip() || reply_xid(reply) != Some(xid) {
+            continue;
+        }
+        let port = XdrReader::new(reply_results(reply).ok()?).u32().ok()?;
+        return u16::try_from(port).ok().filter(|p| *p != 0);
+    }
+}
+
+fn resolve(host: &str, port: u16) -> Option<SocketAddr> {
+    (host, port).to_socket_addrs().ok()?.next()
+}
+
+// ── the link ───────────────────────────────────────────────────────────────
+
+/// One TCP connection to DEVICE_CORE, with its own xid sequence and the
+/// deadline every call on it is held to.
+pub struct Channel {
+    stream: TcpStream,
+    xid: u32,
+    deadline: Instant,
+    stop_poll: Duration,
+    max_record: usize,
+}
+
+/// What `create_link` gave back.
+#[derive(Debug, Clone, Copy)]
+pub struct Link {
+    pub id: i32,
+    /// The largest `device_write` payload the device accepts in one call.
+    pub max_recv_size: u32,
+}
+
+impl Channel {
+    /// Connect to `host`'s DEVICE_CORE: portmapper first, fallback port when
+    /// it does not say, the connect itself bounded by `connect_timeout` and
+    /// the deadline.
+    pub fn open(host: &str, deadline: Instant, s: &Settings) -> Result<Channel, Vxi11Error> {
+        let port = portmapper_getport(host, s.portmapper_port, s.portmapper_timeout.min(remaining(deadline)))
+            .unwrap_or(s.vxi11_fallback_port);
+        Channel::connect(host, port, deadline, s)
+    }
+
+    /// Connect to a known DEVICE_CORE port.
+    pub fn connect(host: &str, port: u16, deadline: Instant, s: &Settings) -> Result<Channel, Vxi11Error> {
+        let addr = resolve(host, port)
+            .ok_or_else(|| Vxi11Error::Io(io::Error::new(io::ErrorKind::NotFound, format!("{host}: no address"))))?;
+        let wait = s.connect_timeout.min(remaining(deadline));
+        if wait.is_zero() {
+            return Err(Vxi11Error::TimedOut);
+        }
+        let stream = TcpStream::connect_timeout(&addr, wait).map_err(from_io)?;
+        let _ = stream.set_nodelay(true);
+        Ok(Channel {
+            stream,
+            xid: 100,
+            deadline,
+            stop_poll: s.stop_poll,
+            max_record: s.read_request_bytes as usize + REPLY_OVERHEAD,
+        })
+    }
+
+    /// One call and ITS reply. `wait` bounds this call; the channel's deadline
+    /// bounds it too, unless `past_deadline` (the teardown, which must be
+    /// attempted even when the exchange ran out of time — it gets `wait`).
+    /// `honour_stop` is false for the teardown for the same reason.
+    fn call(
+        &mut self,
+        proc_: u32,
+        args: &[u8],
+        wait: Duration,
+        past_deadline: bool,
+        honour_stop: bool,
+    ) -> Result<Vec<u8>, Vxi11Error> {
+        let until = if past_deadline { Instant::now() + wait } else { (Instant::now() + wait).min(self.deadline) };
+        if honour_stop && stopping() {
+            return Err(Vxi11Error::Stopped);
+        }
+        self.xid = self.xid.wrapping_add(1);
+        let want = self.xid;
+        let left = remaining(until);
+        if left.is_zero() {
+            return Err(Vxi11Error::TimedOut);
+        }
+        self.stream.set_write_timeout(Some(left)).map_err(from_io)?;
+        self.stream
+            .write_all(&record(&call_message(want, DEVICE_CORE, DEVICE_CORE_VERSION, proc_, args)))
+            .map_err(from_io)?;
+        loop {
+            let reply = self.read_record(until, honour_stop)?;
+            if reply_xid(&reply) == Some(want) {
+                return reply_results(&reply).map(<[u8]>::to_vec);
+            }
+            // A LATE REPLY to an earlier call on this link — the one that timed
+            // out on our side. Read, and skipped; it is not this call's answer.
+        }
+    }
+
+    /// One whole record (all its fragments), each read bounded by `until`
+    /// and sliced by `stop_poll` so a stop is noticed.
+    fn read_record(&mut self, until: Instant, honour_stop: bool) -> Result<Vec<u8>, Vxi11Error> {
+        let mut message = Vec::new();
+        loop {
+            let mut header = [0u8; 4];
+            self.read_exact(&mut header, until, honour_stop)?;
+            let mark = u32::from_be_bytes(header);
+            let len = (mark & FRAGMENT_LENGTH) as usize;
+            if message.len() + len > self.max_record {
+                return Err(Vxi11Error::Rpc(format!("a {len}-byte fragment is past any reply we asked for")));
+            }
+            let start = message.len();
+            message.resize(start + len, 0);
+            self.read_exact(&mut message[start..], until, honour_stop)?;
+            if mark & LAST_FRAGMENT != 0 {
+                return Ok(message);
+            }
+        }
+    }
+
+    fn read_exact(&mut self, buf: &mut [u8], until: Instant, honour_stop: bool) -> Result<(), Vxi11Error> {
+        let mut filled = 0;
+        while filled < buf.len() {
+            if honour_stop && stopping() {
+                return Err(Vxi11Error::Stopped);
+            }
+            let left = remaining(until);
+            if left.is_zero() {
+                return Err(Vxi11Error::TimedOut);
+            }
+            self.stream.set_read_timeout(Some(left.min(self.stop_poll))).map_err(from_io)?;
+            match self.stream.read(&mut buf[filled..]) {
+                Ok(0) => return Err(Vxi11Error::Closed),
+                Ok(n) => filled += n,
+                Err(e) if matches!(e.kind(), io::ErrorKind::WouldBlock | io::ErrorKind::TimedOut) => continue,
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => return Err(from_io(e)),
+            }
+        }
+        Ok(())
+    }
+
+    /// create_link to `device` (`inst0`, `gpib7,5`, `hislip0` …).
+    pub fn create_link(&mut self, device: &str, lock_timeout: Duration, wait: Duration) -> Result<Link, Vxi11Error> {
+        let args = XdrWriter::new()
+            .i32(0) // clientId
+            .bool(false) // lockDevice
+            .u32(millis(lock_timeout))
+            .opaque(device.as_bytes())
+            .bytes();
+        let reply = self.call(CREATE_LINK, &args, wait, false, true)?;
+        let mut r = XdrReader::new(&reply);
+        let code = r.i32()?;
+        let id = r.i32()?;
+        let _abort_port = r.u32()?;
+        let max_recv_size = r.u32()?;
+        if code != 0 {
+            return Err(Vxi11Error::Device { op: "create_link", code });
+        }
+        Ok(Link { id, max_recv_size })
+    }
+
+    /// device_write the whole of `data`, in chunks the device accepts, END on
+    /// the last.
+    pub fn device_write(&mut self, link: Link, data: &[u8], io_timeout: Duration, wait: Duration) -> Result<(), Vxi11Error> {
+        let chunk = if link.max_recv_size == 0 { data.len().max(1) } else { link.max_recv_size as usize };
+        let mut pieces = data.chunks(chunk).peekable();
+        if pieces.peek().is_none() {
+            return Ok(());
+        }
+        while let Some(piece) = pieces.next() {
+            let flags = if pieces.peek().is_none() { FLAG_END } else { 0 };
+            let args = XdrWriter::new()
+                .i32(link.id)
+                .u32(millis(io_timeout))
+                .u32(millis(io_timeout)) // lock_timeout
+                .u32(flags)
+                .opaque(piece)
+                .bytes();
+            let reply = self.call(DEVICE_WRITE, &args, wait, false, true)?;
+            let code = XdrReader::new(&reply).i32()?;
+            if code != 0 {
+                return Err(Vxi11Error::Device { op: "write", code });
+            }
+        }
+        Ok(())
+    }
+
+    /// device_read until the device says END (or the termination character).
+    pub fn device_read(&mut self, link: Link, request: u32, io_timeout: Duration, wait: Duration) -> Result<Vec<u8>, Vxi11Error> {
+        let mut out = Vec::new();
+        loop {
+            let args = XdrWriter::new()
+                .i32(link.id)
+                .u32(request)
+                .u32(millis(io_timeout))
+                .u32(millis(io_timeout)) // lock_timeout
+                .u32(0) // flags
+                .u32(TERM_CHAR_LF)
+                .bytes();
+            let reply = self.call(DEVICE_READ, &args, wait, false, true)?;
+            let mut r = XdrReader::new(&reply);
+            let code = r.i32()?;
+            if code != 0 {
+                return Err(Vxi11Error::Device { op: "read", code });
+            }
+            let reason = r.u32()?;
+            out.extend_from_slice(r.opaque()?);
+            if reason & (REASON_END | REASON_CHR) != 0 {
+                return Ok(out);
+            }
+            // STILL ARRIVING IS NOT LATE. A screen dump or a long trace comes
+            // in many reads, and the channel's deadline used to be one fixed
+            // instant for the whole exchange, so a transfer still flowing was
+            // cut off mid-block. Every chunk that lands buys the next one a
+            // full `wait`: the timeout is now "the instrument went quiet",
+            // never "the answer was big".
+            self.deadline = self.deadline.max(Instant::now() + wait);
+        }
+    }
+
+    /// device_clear: "forget what you were saying". Attempted past the
+    /// deadline and past a stop, like the teardown it precedes.
+    pub fn device_clear(&mut self, link: Link, io_timeout: Duration, wait: Duration) -> Result<(), Vxi11Error> {
+        let args = XdrWriter::new()
+            .i32(link.id)
+            .u32(0) // flags
+            .u32(millis(io_timeout)) // lock_timeout
+            .u32(millis(io_timeout))
+            .bytes();
+        let reply = self.call(DEVICE_CLEAR, &args, wait, true, false)?;
+        match XdrReader::new(&reply).i32()? {
+            0 => Ok(()),
+            code => Err(Vxi11Error::Device { op: "clear", code }),
+        }
+    }
+
+    /// destroy_link. Always attempted — past the deadline and past a stop —
+    /// with its own `wait`: this is the call that keeps a link from being
+    /// held open on the gateway for its whole keepalive.
+    pub fn destroy_link(&mut self, link: Link, wait: Duration) -> Result<(), Vxi11Error> {
+        let args = XdrWriter::new().i32(link.id).bytes();
+        let reply = self.call(DESTROY_LINK, &args, wait, true, false)?;
+        match XdrReader::new(&reply).i32()? {
+            0 => Ok(()),
+            code => Err(Vxi11Error::Device { op: "destroy_link", code }),
+        }
+    }
+}
+
+/// What one exchange should do.
+pub struct Exchange<'a> {
+    pub host: &'a str,
+    /// The VXI-11 device name the link is created to — the one the resource
+    /// names, never a blanket `inst0` on a named resource's behalf (a LAN
+    /// instrument asked `inst0` for `gpib7,1` answered as itself, and a
+    /// 33220A was published as a GPIB device at an address it never had).
+    pub device: &'a str,
+    pub command: &'a str,
+    pub want_reply: bool,
+    /// The io_timeout asked of the device. The socket waits `gateway_margin`
+    /// longer.
+    pub io_timeout: Duration,
+    pub deadline: Instant,
+    /// Send device_clear before the teardown when the exchange failed.
+    pub clear_on_failure: bool,
+}
+
+/// Connect, create a link, write `command` + `\n`, read the reply if one is
+/// wanted, and DESTROY THE LINK on every path out. Returns the reply text,
+/// trimmed (`""` for a write).
+pub fn exchange(x: &Exchange<'_>, s: &Settings) -> Result<String, Vxi11Error> {
+    exchange_bytes(x, s).map(|raw| decode_reply(&raw))
+}
+
+/// [`exchange`], with the reply's bytes exactly as the instrument sent them —
+/// the only way a binary block (a screen image, a binary trace) survives,
+/// because [`decode_reply`] drops every byte that is not UTF-8.
+pub fn exchange_bytes(x: &Exchange<'_>, s: &Settings) -> Result<Vec<u8>, Vxi11Error> {
+    let Some(_counted) = InFlight::enter() else { return Err(Vxi11Error::Stopped) };
+    let mut channel = Channel::open(x.host, x.deadline, s)?;
+    let wait = x.io_timeout + s.gateway_margin;
+    let link = channel.create_link(x.device, x.io_timeout.min(s.link_lock_timeout_cap), wait)?;
+
+    let outcome = (|| {
+        let mut data = x.command.as_bytes().to_vec();
+        data.push(b'\n');
+        channel.device_write(link, &data, x.io_timeout, wait)?;
+        if !x.want_reply {
+            return Ok(Vec::new());
+        }
+        channel.device_read(link, s.read_request_bytes, x.io_timeout, wait)
+    })();
+
+    if outcome.is_err() && x.clear_on_failure {
+        // A failed exchange leaves the instrument mid-sentence. Device clear
+        // is how GPIB says "forget what you were saying", and it is what keeps
+        // ONE bad query from taking the next several down with it.
+        let _ = channel.device_clear(link, x.io_timeout.min(s.destroy_timeout), s.destroy_timeout);
+    }
+    let _ = channel.destroy_link(link, s.destroy_timeout);
+    outcome
+}
+
+/// Reply bytes as text: invalid UTF-8 DROPPED (as the Python client's
+/// `errors='ignore'` did), surrounding whitespace and the terminator trimmed.
+pub fn decode_reply(raw: &[u8]) -> String {
+    String::from_utf8_lossy(raw).replace('\u{FFFD}', "").trim().to_string()
+}
+
+pub fn remaining(until: Instant) -> Duration {
+    until.saturating_duration_since(Instant::now())
+}
+
+fn millis(d: Duration) -> u32 {
+    u32::try_from(d.as_millis()).unwrap_or(u32::MAX)
+}
+
+#[cfg(test)]
+mod tests;

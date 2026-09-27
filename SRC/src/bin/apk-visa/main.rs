@@ -15,8 +15,15 @@
 //! live `…/visa/Scan/State` this agent announces is the orchestrator's cue to
 //! redraw the Discovered tab (`services::discovered_panels` there).
 //!
-//! THE IMAGE IS `plugins-python`: the probe and the write are `python3 -c`
-//! programs over pyvisa (see `visa_constants`), exactly as they were on the node.
+//! THE IMAGE IS THE PLAIN PLUGIN ONE. The probe and the write were `python3 -c`
+//! programs over pyvisa, which is why this ran in `plugins-python`; they are
+//! native now (`apkaudio_visa::vxi11`, `apkaudio_visa::instrument`), and every
+//! number they run on is `config.ini`'s (`apkaudio_visa::settings`).
+//!
+//! SIGTERM (a `docker stop`) CLOSES LINKS BEFORE IT EXITS. It used to be what
+//! the agent sent a Python probe so the script's `finally` destroyed its link;
+//! now it is sent to the agent, and the same promise is kept here — see
+//! `stop_on_sigterm`.
 //!
 //! Environment:
 //!   APK_INSTRUMENTS_DIR    the instrument library (declared sheets + KOMAND
@@ -26,7 +33,6 @@
 //!   APKAUDIO_VISA_SCAN_INTERVAL_SECS / APKAUDIO_VISA_HEARTBEAT_SECS  as before
 
 mod visa;
-mod visa_constants;
 mod visa_scan;
 
 use std::path::PathBuf;
@@ -73,8 +79,41 @@ fn run_visa_agent(mqtt_host: &str, mqtt_port: u16) {
     };
     let library = library();
     println!("📚 [VISA] instrument library: {}", library.display());
+    // Read now, not on the first probe: a config.ini missing a key stops the
+    // agent at boot, naming the key, rather than mid-scan.
+    let _ = apkaudio_visa::settings::settings();
     runtime.block_on(async move {
         visa_scan::spawn(library, mqtt_host.to_string(), mqtt_port, no_scan());
-        std::future::pending::<()>().await;
+        stop_on_sigterm().await;
     });
+}
+
+/// Wait for SIGTERM, then let every open link be destroyed before exiting.
+///
+/// A VXI-11 link abandoned mid-exchange stays OPEN on an E5810 for its 7200 s
+/// keepalive, and a handful jam the gateway's bus. So a stop is not an exit:
+/// new exchanges are refused, the ones in flight notice within `stop_poll_ms`
+/// and go straight to DESTROY_LINK, and the process leaves when none are left
+/// or `shutdown_grace_ms` has passed. Without a handler, the process (PID 1 in
+/// its container) would ignore SIGTERM until Docker's SIGKILL.
+async fn stop_on_sigterm() {
+    let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) else {
+        eprintln!("⚠️  [VISA] no SIGTERM handler — a stop will not wait for links to close");
+        return std::future::pending::<()>().await;
+    };
+    term.recv().await;
+    apkaudio_visa::vxi11::request_stop();
+    let grace = apkaudio_visa::settings::settings().shutdown_grace;
+    let poll = apkaudio_visa::settings::settings().stop_poll;
+    let until = tokio::time::Instant::now() + grace;
+    while apkaudio_visa::vxi11::in_flight() > 0 && tokio::time::Instant::now() < until {
+        tokio::time::sleep(poll).await;
+    }
+    let left = apkaudio_visa::vxi11::in_flight();
+    if left > 0 {
+        eprintln!("🛑 [VISA] SIGTERM: {left} exchange(s) still open after {grace:?} — exiting anyway");
+    } else {
+        println!("🛑 [VISA] SIGTERM: every link closed — exiting");
+    }
+    std::process::exit(0);
 }

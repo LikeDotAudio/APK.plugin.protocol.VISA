@@ -15,10 +15,18 @@ pub mod scan_for_devices;
 pub mod pyvisa_wrapper;
 #[cfg(feature = "python")] pub mod mqtt;
 pub mod scanner;
+// Every tunable below, from config.ini — see settings.rs for why no number
+// lives in code.
+pub mod settings;
+// The native VXI-11 client and the one-question exchange over it (or a raw
+// SCPI socket, or a serial port) — what the `python3 -c` probe and write were.
+pub mod vxi11;
+pub mod instrument;
 pub mod mdns_zeroconf;
 pub mod usb_enumerator;
 pub mod serial_hunter;
 pub mod serial_publish;
+pub mod usbtmc;
 // Moved to lib:BENCH (PLAN-3316.01 step 6.6) so the orchestrator's panel
 // builder can read the document without linking this driver. Same path here.
 pub use apkaudio_bench::device_doc;

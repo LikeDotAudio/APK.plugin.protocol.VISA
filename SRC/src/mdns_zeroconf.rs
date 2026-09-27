@@ -9,73 +9,73 @@
 //! An advertised port is a claim, not a fact: the host is port-probed rather
 //! than trusted, because instruments advertise ports they do not serve.
 //!
-//! All six service types share ONE listen window rather than taking a window
+//! Every service type shares ONE listen window rather than taking a window
 //! each in sequence, and the hosts that answer are probed concurrently. Six
-//! sequential windows made discovery cost the sum of every timeout.
+//! sequential windows made discovery cost the sum of every timeout. The types,
+//! the window and the ports are `config.ini`'s (`mdns_*`, `socket_ports`).
 
 use std::collections::HashSet;
 use std::net::{IpAddr, SocketAddr, TcpStream};
-use std::time::Duration;
 
-/// Service types worth browsing.
-///
-/// This used to browse only `_lxi._tcp` and `_oca._tcp`, which misses a large
-/// slice of real hardware. A Rigol scope on the bench advertises itself as plain
-/// **`_http._tcp`** (`rigollan._http._tcp.local.`) and was therefore invisible to
-/// this path — even though the standalone DNS-SD agent saw it and the instrument
-/// was listening on both VXI-11 and a raw-socket port.
-///
-/// `_http._tcp` is included deliberately even though HTTP is not SCPI: many LXI
-/// instruments advertise only their web UI. The advertisement's value is that it
-/// names a *host worth probing*; PROBE_PORTS decides what it actually speaks.
-const SERVICE_TYPES: [&str; 6] = [
-    "_lxi._tcp.local.",         // LXI — the standards-compliant case
-    "_oca._tcp.local.",         // AES70 / OCA
-    "_vxi-11._tcp.local.",      // VXI-11
-    "_scpi-raw._tcp.local.",    // raw SCPI socket
-    "_hislip._tcp.local.",      // HiSLIP
-    "_http._tcp.local.",        // web UI only — e.g. Rigol
-];
+use crate::settings::settings;
 
-/// Instrument transports probed against every advertised host.
+// THE SERVICE TYPES ARE `config.ini`'s (`mdns_service_types`), and so are the
+// window and the ports. Why the list is as wide as it is:
+//
+// This used to browse only `_lxi._tcp` and `_oca._tcp`, which misses a large
+// slice of real hardware. A Rigol scope on the bench advertises itself as plain
+// **`_http._tcp`** (`rigollan._http._tcp.local.`) and was therefore invisible to
+// this path — even though the standalone DNS-SD agent saw it and the instrument
+// was listening on both VXI-11 and a raw-socket port.
+//
+// `_http._tcp` is included deliberately even though HTTP is not SCPI: many LXI
+// instruments advertise only their web UI. The advertisement's value is that it
+// names a *host worth probing*; the probed ports decide what it actually speaks.
+
+/// Instrument transports probed against every advertised host: the VXI-11
+/// portmapper (`TCPIP::<ip>::INSTR`), then every raw SCPI port
+/// (`TCPIP::<ip>::<port>::SOCKET`).
 ///
 /// The advertised port is frequently NOT the control port: a scope announcing
 /// `_http._tcp` on :80 still takes SCPI on 5555. Trusting the advertisement
 /// produced resources that pointed at a web server.
-const PROBE_PORTS: [(u16, &str); 3] = [
-    (111, "INSTR"),    // VXI-11 portmapper -> TCPIP::<ip>::INSTR
-    (5025, "SOCKET"),  // raw SCPI
-    (5555, "SOCKET"),  // raw SCPI (Rigol and friends)
-];
-
-const PROBE_TIMEOUT: Duration = Duration::from_millis(700);
+fn probe_ports() -> Vec<(u16, bool)> {
+    let s = settings();
+    let mut ports = vec![(s.portmapper_port, true)];
+    for p in s.socket_fallback_ports.iter().chain(&s.socket_ports) {
+        if !ports.iter().any(|(q, _)| q == p) {
+            ports.push((*p, false));
+        }
+    }
+    ports
+}
 
 fn port_open(ip: IpAddr, port: u16) -> bool {
-    TcpStream::connect_timeout(&SocketAddr::new(ip, port), PROBE_TIMEOUT).is_ok()
+    TcpStream::connect_timeout(&SocketAddr::new(ip, port), settings().mdns_probe_timeout).is_ok()
 }
 
 /// Turn one advertised host into the VISA resource strings it can actually serve.
 ///
-/// The three ports are probed at the same time, not one after another. They are
-/// three independent facts about one host — whether it speaks VXI-11 says
-/// nothing about whether it also takes raw SCPI — and asked in sequence a host
-/// that is advertised but unplugged costs three whole timeouts instead of one.
+/// The ports are probed at the same time, not one after another. They are
+/// independent facts about one host — whether it speaks VXI-11 says nothing
+/// about whether it also takes raw SCPI — and asked in sequence a host that is
+/// advertised but unplugged costs every timeout instead of one.
 fn resources_for_host(ip: IpAddr) -> Vec<String> {
-    let probes: Vec<_> = PROBE_PORTS
-        .iter()
-        .map(|&(port, kind)| std::thread::spawn(move || (port, kind, port_open(ip, port))))
+    let probes: Vec<_> = probe_ports()
+        .into_iter()
+        .map(|(port, vxi11)| std::thread::spawn(move || (port, vxi11, port_open(ip, port))))
         .collect();
 
-    // Collected in PROBE_PORTS order, not in the order the sockets answered:
-    // the caller's dedup keeps the first sighting, so VXI-11 must stay ahead of
-    // the raw sockets whatever the network's timing happened to be.
+    // Collected in probe order, not in the order the sockets answered: the
+    // caller's dedup keeps the first sighting, so VXI-11 must stay ahead of the
+    // raw sockets whatever the network's timing happened to be.
     let mut out = Vec::new();
     for probe in probes {
-        let Ok((port, kind, open)) = probe.join() else { continue };
+        let Ok((port, vxi11, open)) = probe.join() else { continue };
         if !open {
             continue;
         }
-        if kind == "INSTR" {
+        if vxi11 {
             // VXI-11 is addressed without a port in VISA syntax.
             out.push(format!("TCPIP::{}::INSTR", ip));
         } else {
@@ -102,7 +102,7 @@ pub fn discover_mdns_devices() -> Vec<String> {
     // several service types (_lxi AND _http, say); probing per advertisement
     // would connect to it once per type for no benefit.
     //
-    // ALL SIX QUERIES GO OUT FIRST, THEN ONE LISTENING WINDOW COVERS THEM ALL.
+    // EVERY QUERY GOES OUT FIRST, THEN ONE LISTENING WINDOW COVERS THEM ALL.
     //
     // This used to be six windows in a row: browse, listen 500ms, stop, next.
     // mDNS is a multicast conversation, not a request/response call — the six
@@ -111,9 +111,10 @@ pub fn discover_mdns_devices() -> Vec<String> {
     // not make the network any more orderly; it just made a silent LAN cost
     // three seconds instead of half of one, on every scan, forever.
     let mut receivers = Vec::new();
-    for service_type in SERVICE_TYPES {
+    let s = settings();
+    for service_type in &s.mdns_service_types {
         match mdns.browse(service_type) {
-            Ok(r) => receivers.push((service_type, r)),
+            Ok(r) => receivers.push((service_type.as_str(), r)),
             Err(_) => continue,
         }
     }
@@ -122,9 +123,9 @@ pub fn discover_mdns_devices() -> Vec<String> {
     // on a quiet LAN. The poll is short so no one receiver can hold the window
     // while another has an answer waiting.
     let start = std::time::Instant::now();
-    while start.elapsed() < Duration::from_millis(500) {
+    while start.elapsed() < s.mdns_window {
         for (_, receiver) in &receivers {
-            while let Ok(event) = receiver.recv_timeout(Duration::from_millis(5)) {
+            while let Ok(event) = receiver.recv_timeout(s.mdns_poll) {
                 if let mdns_sd::ServiceEvent::ServiceResolved(info) = event {
                     for addr in info.get_addresses() {
                         seen_hosts.insert(addr.to_ip_addr());

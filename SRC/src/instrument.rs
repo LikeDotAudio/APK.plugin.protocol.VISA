@@ -1,0 +1,579 @@
+// Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
+// MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
+//! One question to one instrument, over whichever transport its VISA resource
+//! names: the `*IDN?` probe the scan and the heartbeat ask, and the SCPI write
+//! the Write daemon runs.
+//!
+//! WAS TWO `python3 -c` PROGRAMS (`VISA_PROBE_SCRIPT`, `VISA_WRITE_SCRIPT`),
+//! run once per question in the `plugins-python` image. They are native now,
+//! and the image is the plain plugin one. What they did is kept, rule for rule:
+//!
+//!   * `TCPIP::<host>::<device>::INSTR` — VXI-11 to the device the resource
+//!     NAMES (`gpib7,5` behind a gateway), through [`crate::vxi11`]. This was
+//!     the hand-written Python client; no device clear, no lock expiry.
+//!   * `TCPIP::<host>::INSTR` — VXI-11 to `inst0`. This was pyvisa's path, and
+//!     it keeps pyvisa's two habits: DEVICE CLEAR after a failed exchange, and
+//!     (probe only) the gateway's lock-expiry page after "error creating link:
+//!     3" / VI_ERROR_IO.
+//!   * `TCPIP::<host>::<port>::SOCKET` — raw SCPI over TCP, newline terminated.
+//!   * `ASRL<path>::INSTR` — the serial hunter's: probed with `hunt_port` at the
+//!     port's declared or negotiated settings, written at the same settings.
+//!     NEVER at a guessed 9600-8N1: the ladder's guesses made four meters beep.
+//!   * `USB<n>::0x<vid>::0x<pid>[::<serial>]::INSTR` — through the kernel's
+//!     usbtmc driver (`/dev/usbtmc<N>`); see `usbtmc`.
+//!   * `GPIB…` (local) — a clear error. It needs a linux-gpib backend this
+//!     image has never carried; pyvisa-py failed on it here too, only less
+//!     plainly.
+//!
+//! What pyvisa's session also did — its own open/close — is the VXI-11
+//! client's create_link / destroy_link, on every path out. The deadline that
+//! used to be a subprocess ceiling (SIGTERM, then SIGKILL) is a deadline on
+//! every socket operation, so no question outlives it by more than its
+//! teardown.
+
+use std::io::{Read, Write};
+use std::net::TcpStream;
+use std::time::{Duration, Instant};
+
+use serde_json::{json, Value};
+
+use crate::settings::Settings;
+use crate::vxi11::{self, Vxi11Error};
+
+/// What a VISA resource string asks for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Resource {
+    /// VXI-11 to `device` on `host`. `explicit_device`: the resource named the
+    /// device (`gpib7,5`, `hislip0`); `false` is the bare `TCPIP::host::INSTR`
+    /// form, whose device is `inst0`.
+    Vxi11 { host: String, device: String, explicit_device: bool },
+    /// Raw SCPI over TCP.
+    Socket { host: String, port: u16 },
+    /// A serial port, by its path (`/dev/ttyUSB0`).
+    Serial { path: String },
+    /// A USB instrument, through the kernel's usbtmc driver — see `usbtmc`.
+    Usb { resource: String },
+    /// A resource this agent cannot speak, and why.
+    Unsupported { reason: String },
+}
+
+/// Parse one VISA resource string. Case-insensitive in its keywords, as VISA is.
+pub fn parse_resource(resource: &str) -> Resource {
+    let resource = resource.trim();
+    let parts: Vec<&str> = resource.split("::").collect();
+    let upper = parts.first().map(|p| p.to_ascii_uppercase()).unwrap_or_default();
+    let unsupported = |reason: String| Resource::Unsupported { reason };
+
+    if let Some(board) = upper.strip_prefix("TCPIP") {
+        if !board.chars().all(|c| c.is_ascii_digit()) {
+            return unsupported(format!("{resource}: not a TCPIP resource"));
+        }
+        let host = parts.get(1).map(|h| h.trim()).unwrap_or("");
+        if host.is_empty() {
+            return unsupported(format!("{resource}: no host"));
+        }
+        let kind = parts.last().map(|k| k.to_ascii_uppercase()).unwrap_or_default();
+        return match (parts.len(), kind.as_str()) {
+            (3, "INSTR") => Resource::Vxi11 {
+                host: host.to_string(),
+                device: "inst0".to_string(),
+                explicit_device: false,
+            },
+            (4, "INSTR") => {
+                let device = parts[2].trim();
+                if device.is_empty() {
+                    return unsupported(format!("{resource}: empty device name"));
+                }
+                Resource::Vxi11 {
+                    host: host.to_string(),
+                    device: device.to_string(),
+                    // A numeric "device" is what the Python client left to
+                    // pyvisa; it keeps pyvisa's path (clear, lock expiry).
+                    explicit_device: !device.chars().all(|c| c.is_ascii_digit()),
+                }
+            }
+            (4, "SOCKET") => match parts[2].trim().parse::<u16>() {
+                Ok(port) if port != 0 => Resource::Socket { host: host.to_string(), port },
+                _ => unsupported(format!("{resource}: {:?} is not a port", parts[2])),
+            },
+            _ => unsupported(format!("{resource}: not a TCPIP INSTR or SOCKET resource")),
+        };
+    }
+    if upper.starts_with("ASRL") && parts.len() == 2 && parts[1].eq_ignore_ascii_case("INSTR") {
+        let path = parts[0][4..].trim();
+        if path.is_empty() {
+            return unsupported(format!("{resource}: no serial port named"));
+        }
+        return Resource::Serial { path: path.to_string() };
+    }
+    if upper.starts_with("USB") {
+        return match crate::usbtmc::parse(resource) {
+            Some(_) => Resource::Usb { resource: resource.to_string() },
+            None => unsupported(format!("{resource}: not a USB<n>::0x<vid>::0x<pid>[::<serial>]::INSTR resource")),
+        };
+    }
+    if upper.starts_with("GPIB") {
+        return unsupported(format!(
+            "{resource}: a local GPIB board needs linux-gpib, which this image does not carry \
+             (a GPIB instrument behind a LAN gateway is TCPIP::<gateway>::gpibN,M::INSTR)"
+        ));
+    }
+    unsupported(format!("{resource}: not a VISA resource this agent speaks"))
+}
+
+/// A `*IDN?` reply as the probe's JSON record. The split every SCPI
+/// instrument answers in: make, model, serial, firmware — fields missing from
+/// the reply are `Unknown` (model) or empty, and `raw_idn` is the whole line.
+pub fn idn_record(idn: &str) -> Value {
+    let raw = idn.trim();
+    let parts: Vec<&str> = raw.split(',').map(str::trim).collect();
+    let part = |i: usize, missing: &str| parts.get(i).map(|p| p.to_string()).unwrap_or_else(|| missing.to_string());
+    json!({
+        "manufacturer": part(0, "Unknown"),
+        "model": part(1, "Unknown"),
+        "serial": part(2, ""),
+        "firmware": part(3, ""),
+        "raw_idn": raw,
+    })
+}
+
+fn error_record(why: impl std::fmt::Display) -> Value {
+    let why = why.to_string();
+    json!({ "error": if why.is_empty() { "no response".to_string() } else { why } })
+}
+
+/// The longest a probe can take: its deadline, plus the one teardown round
+/// trip allowed past it. What the heartbeat paces its rotation by — the job
+/// the Python ceiling (deadline + 1 s, then SIGTERM) used to do.
+pub fn probe_ceiling(s: &Settings) -> Duration {
+    s.probe_deadline + s.destroy_timeout
+}
+
+/// Ask `resource` who it is. Always a JSON record: the identity
+/// (`manufacturer`, `model`, `serial`, `firmware`, `raw_idn`), or `{"error"}`.
+/// Blocking; the agent runs it off its runtime.
+pub fn probe_idn(resource: &str, s: &Settings) -> Value {
+    let deadline = Instant::now() + s.probe_deadline;
+    let answer = match parse_resource(resource) {
+        Resource::Vxi11 { host, device, explicit_device } => {
+            let asked = vxi11::exchange(
+                &vxi11::Exchange {
+                    host: &host,
+                    device: &device,
+                    command: "*IDN?",
+                    want_reply: true,
+                    io_timeout: s.probe_io_timeout,
+                    deadline,
+                    clear_on_failure: !explicit_device,
+                },
+                s,
+            );
+            if let Err(why) = &asked {
+                // pyvisa's path only, as before: a gateway holding a stuck
+                // VXI-11 lock refuses the link, and its expiry page frees it
+                // for the next pass.
+                if !explicit_device && why.suggests_stuck_lock() {
+                    expire_gateway_locks(&host, s);
+                }
+            }
+            asked.map_err(|e| e.to_string())
+        }
+        Resource::Socket { host, port } => {
+            socket_exchange(&host, port, "*IDN?", true, s.probe_io_timeout, deadline, s)
+        }
+        Resource::Serial { path } => return probe_serial(&path),
+        Resource::Usb { resource } => crate::usbtmc::exchange(&resource, "*IDN?", true, s.probe_io_timeout)
+            .map(|raw| vxi11::decode_reply(&raw)),
+        Resource::Unsupported { reason } => Err(reason),
+    };
+    match answer {
+        Ok(idn) if !idn.trim().is_empty() => idn_record(&idn),
+        Ok(_) => error_record("empty *IDN? reply"),
+        Err(why) => error_record(why),
+    }
+}
+
+/// A serial instrument's probe is the hunter's, at the port's declared or
+/// cached settings, asked once — never the ladder. The record carries the
+/// hunter's own parse of the identity, the one its row was published from, so
+/// the heartbeat compares like with like.
+fn probe_serial(path: &str) -> Value {
+    let Some(finding) = crate::serial_hunter::hunt_port(path) else {
+        return error_record(format!("{path} is not a port on this machine now"));
+    };
+    match finding.idn {
+        Some(idn) if !idn.raw.trim().is_empty() => json!({
+            "manufacturer": idn.manufacturer,
+            "model": idn.model,
+            "serial": idn.serial,
+            "firmware": idn.firmware,
+            "raw_idn": idn.raw,
+        }),
+        _ => error_record(finding.evidence),
+    }
+}
+
+/// Run one SCPI command. A query (anything with `?`) returns its reply; a
+/// set returns `""`. `Err` is a failure, never a reading.
+///
+/// The reply timeout follows the question ([`Settings::write_timeout_for`]),
+/// and the whole exchange is held to that plus `write_deadline_slack`.
+pub fn write(resource: &str, command: &str, s: &Settings) -> Result<String, String> {
+    write_bytes(resource, command, s).map(|raw| vxi11::decode_reply(&raw))
+}
+
+/// [`write`], with the reply's bytes exactly as sent: a definite-length block
+/// (`#<d><len><bytes>`, a screen image or a binary trace) whole, header
+/// included; any other reply its first line. The timeout is INACTIVITY, not
+/// size: every chunk that arrives restarts it, so a big answer still flowing is
+/// never cut off, and one that stops flowing is an `Err`.
+pub fn write_bytes(resource: &str, command: &str, s: &Settings) -> Result<Vec<u8>, String> {
+    write_bytes_within(resource, command, s.write_timeout_for(command), s)
+}
+
+/// [`write_bytes`] with the reply timeout given rather than looked up — the
+/// error-queue drain asks with a short one of its own.
+pub fn write_bytes_within(resource: &str, command: &str, io_timeout: Duration, s: &Settings) -> Result<Vec<u8>, String> {
+    let want_reply = command.contains('?');
+    let deadline = Instant::now() + io_timeout + s.write_deadline_slack;
+    match parse_resource(resource) {
+        Resource::Vxi11 { host, device, explicit_device } => {
+            let x = vxi11::Exchange {
+                host: &host,
+                device: &device,
+                command,
+                want_reply,
+                io_timeout,
+                deadline,
+                clear_on_failure: !explicit_device,
+            };
+            match vxi11::exchange_bytes(&x, s) {
+                // A LOCK LEFT BY THE LAST FAILURE is not this command's fault.
+                // The gateway holds an abandoned link's lock after a timeout
+                // and refuses what follows (`write error 11`, several in a
+                // row); its expiry page frees it, and the command is asked
+                // once more, on a fresh clock. A second failure is the answer.
+                Err(why) if why.suggests_stuck_lock() => {
+                    eprintln!("      🔓 [VISA] {host}: {why} — expiring the gateway's locks and asking once more");
+                    expire_gateway_locks(&host, s);
+                    let deadline = Instant::now() + io_timeout + s.write_deadline_slack;
+                    vxi11::exchange_bytes(&vxi11::Exchange { deadline, ..x }, s)
+                }
+                other => other,
+            }
+            .map_err(|e| e.to_string())
+        }
+        Resource::Socket { host, port } => socket_exchange_bytes(&host, port, command, want_reply, io_timeout, deadline, s),
+        Resource::Serial { path } => serial_exchange(&path, command, want_reply, io_timeout, deadline),
+        Resource::Usb { resource } => crate::usbtmc::exchange(&resource, command, want_reply, io_timeout),
+        Resource::Unsupported { reason } => Err(reason),
+    }
+}
+
+/// Raw SCPI over TCP: connect, send `command\n`, and for a query read to the
+/// first newline. Every step inside `deadline`; the read inside `io_timeout`
+/// as well, and sliced by `stop_poll` so a process stop is noticed.
+pub fn socket_exchange(
+    host: &str,
+    port: u16,
+    command: &str,
+    want_reply: bool,
+    io_timeout: Duration,
+    deadline: Instant,
+    s: &Settings,
+) -> Result<String, String> {
+    socket_exchange_bytes(host, port, command, want_reply, io_timeout, deadline, s).map(|raw| vxi11::decode_reply(&raw))
+}
+
+/// A reply read to its end is whole: a definite-length block when all of its
+/// declared bytes are in (its payload may hold any byte, `\n` included), and
+/// anything else at its first newline. `#0` is the indefinite-length block,
+/// which ends at a newline like text.
+pub fn reply_complete(buf: &[u8]) -> bool {
+    match block_len(buf) {
+        Some(total) => buf.len() >= total,
+        None => buf.contains(&b'\n'),
+    }
+}
+
+/// The whole length (header included) of the definite-length block `buf`
+/// starts, `usize::MAX` while its header is still arriving, `None` when `buf`
+/// is not one.
+pub fn block_len(buf: &[u8]) -> Option<usize> {
+    if buf.first() != Some(&b'#') {
+        return None;
+    }
+    let Some(&d) = buf.get(1) else { return Some(usize::MAX) };
+    let digits = (d as char).to_digit(10)? as usize;
+    if digits == 0 {
+        return None;
+    }
+    let Some(len) = buf.get(2..2 + digits) else { return Some(usize::MAX) };
+    let len: usize = std::str::from_utf8(len).ok()?.parse().ok()?;
+    Some(2 + digits + len)
+}
+
+/// The reply, cut to what it is: a block to its declared end, text to its
+/// first line.
+pub fn reply_bytes(mut buf: Vec<u8>) -> Vec<u8> {
+    match block_len(&buf) {
+        Some(total) if total <= buf.len() => { buf.truncate(total); buf }
+        _ => buf.split(|b| *b == b'\n').next().unwrap_or_default().to_vec(),
+    }
+}
+
+fn socket_exchange_bytes(
+    host: &str,
+    port: u16,
+    command: &str,
+    want_reply: bool,
+    io_timeout: Duration,
+    deadline: Instant,
+    s: &Settings,
+) -> Result<Vec<u8>, String> {
+    let Some(_counted) = vxi11::InFlight::enter() else { return Err(Vxi11Error::Stopped.to_string()) };
+    let addr = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
+        .ok()
+        .and_then(|mut a| a.next())
+        .ok_or_else(|| format!("{host}: no address"))?;
+    let wait = s.connect_timeout.min(vxi11::remaining(deadline));
+    if wait.is_zero() {
+        return Err(Vxi11Error::TimedOut.to_string());
+    }
+    let mut stream = TcpStream::connect_timeout(&addr, wait).map_err(|e| e.to_string())?;
+    let _ = stream.set_nodelay(true);
+    let _ = stream.set_write_timeout(Some(vxi11::remaining(deadline).max(Duration::from_millis(1))));
+    stream.write_all(format!("{command}\n").as_bytes()).map_err(|e| e.to_string())?;
+    if !want_reply {
+        return Ok(Vec::new());
+    }
+    let mut until = (Instant::now() + io_timeout).min(deadline);
+    let mut reply = Vec::new();
+    let mut chunk = [0u8; 4096];
+    loop {
+        if vxi11::stopping() {
+            return Err(Vxi11Error::Stopped.to_string());
+        }
+        let left = vxi11::remaining(until);
+        if left.is_zero() {
+            return Err(Vxi11Error::TimedOut.to_string());
+        }
+        let _ = stream.set_read_timeout(Some(left.min(s.stop_poll)));
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                reply.extend_from_slice(&chunk[..n]);
+                if reply_complete(&reply) {
+                    break;
+                }
+                // Still arriving: the timeout is inactivity, not size.
+                until = Instant::now() + io_timeout;
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+            Err(e) => return Err(e.to_string()),
+        }
+    }
+    Ok(reply_bytes(reply))
+}
+
+/// SCPI over a serial port, at the settings the hunter declared or
+/// negotiated for it — and refused, not guessed, when there are none.
+fn serial_exchange(path: &str, command: &str, want_reply: bool, io_timeout: Duration, deadline: Instant) -> Result<Vec<u8>, String> {
+    use crate::serial_hunter;
+    let Some(_counted) = vxi11::InFlight::enter() else { return Err(Vxi11Error::Stopped.to_string()) };
+    let settings = serial_hunter::cached_settings_for_path(path).ok_or_else(|| {
+        format!("{path}: no declared or negotiated line settings — Refresh it (or declare APK_SERIAL_SETTINGS) first")
+    })?;
+    let mut until = (Instant::now() + io_timeout).min(deadline);
+    let mut port = serial_hunter::open_port(path, settings, vxi11::remaining(until).max(Duration::from_millis(1)))?;
+    let _ = port.clear(serialport::ClearBuffer::All);
+    port.write_all(format!("{command}\n").as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+    let _ = port.flush();
+    if !want_reply {
+        return Ok(Vec::new());
+    }
+    let mut reply = Vec::new();
+    let mut chunk = [0u8; 512];
+    while !reply_complete(&reply) {
+        let left = vxi11::remaining(until);
+        if left.is_zero() {
+            return Err(Vxi11Error::TimedOut.to_string());
+        }
+        let _ = port.set_timeout(left);
+        match port.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(n) => {
+                reply.extend_from_slice(&chunk[..n]);
+                // Still arriving: the timeout is inactivity, not size.
+                until = Instant::now() + io_timeout;
+            }
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                return Err(Vxi11Error::TimedOut.to_string());
+            }
+            Err(e) => return Err(format!("{path}: {e}")),
+        }
+    }
+    Ok(reply_bytes(reply))
+}
+
+/// Ask a LAN/GPIB gateway to expire its VXI-11 locks (its `toexpire` page).
+/// Best effort; nothing is read from the answer.
+pub fn expire_gateway_locks(host: &str, s: &Settings) {
+    let _ = crate::scanner::http_get(host, &s.gateway_expire_page, s.gateway_expire_timeout);
+}
+
+/// Pop the instrument's error queue: every entry it holds, oldest first, up
+/// to `error_drain_max`. `Ok(vec![])` is an empty queue — the instrument
+/// answered and has nothing to say. `Err` is the first question going
+/// unanswered too, which is the instrument (or its link) not answering at all.
+///
+/// WHY THIS EXISTS. A query the instrument does not accept is, on most SCPI
+/// boxes, not answered with an error — it is not answered. The refusal goes
+/// into the error queue (`-113,"Undefined header"`) and the link just times
+/// out, so "timed out" was the only thing anyone saw, row after row, with the
+/// reason sitting one question away.
+pub fn read_error_queue(resource: &str, s: &Settings) -> Result<Vec<String>, String> {
+    let mut errors = Vec::new();
+    for _ in 0..s.error_drain_max {
+        let reply = match write_bytes_within(resource, &s.error_query, s.error_query_timeout, s) {
+            Ok(raw) => vxi11::decode_reply(&raw).trim().to_string(),
+            Err(why) if errors.is_empty() => return Err(why),
+            // Part of the queue is already in hand; say that much.
+            Err(_) => break,
+        };
+        match crate::pyvisa_wrapper::error_code(&reply) {
+            Some(0) => break,
+            Some(_) => errors.push(reply),
+            // Not an error-queue reply (a stale answer to the command that
+            // failed, arriving late): kept as evidence, and the drain ends.
+            None => {
+                errors.push(reply);
+                break;
+            }
+        }
+    }
+    Ok(errors)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resources_name_their_transport() {
+        assert_eq!(
+            parse_resource("TCPIP::44.44.44.155::INSTR"),
+            Resource::Vxi11 { host: "44.44.44.155".into(), device: "inst0".into(), explicit_device: false }
+        );
+        assert_eq!(
+            parse_resource("tcpip0::44.44.44.222::gpib7,5::instr"),
+            Resource::Vxi11 { host: "44.44.44.222".into(), device: "gpib7,5".into(), explicit_device: true }
+        );
+        assert_eq!(
+            parse_resource("TCPIP::44.44.44.161::5555::SOCKET"),
+            Resource::Socket { host: "44.44.44.161".into(), port: 5555 }
+        );
+        assert_eq!(
+            parse_resource("ASRL/dev/ttyUSB0::INSTR"),
+            Resource::Serial { path: "/dev/ttyUSB0".into() }
+        );
+        // A numeric device stays on the old pyvisa path.
+        assert!(matches!(
+            parse_resource("TCPIP::10.0.0.1::7::INSTR"),
+            Resource::Vxi11 { explicit_device: false, .. }
+        ));
+    }
+
+    #[test]
+    fn what_this_image_cannot_speak_says_so() {
+        for r in ["GPIB0::10::INSTR"] {
+            let Resource::Unsupported { reason } = parse_resource(r) else { panic!("{r} parsed") };
+            assert!(reason.contains("this image does not carry"), "{reason}");
+        }
+        for r in ["", "TCPIP::::INSTR", "TCPIPX::1.2.3.4::INSTR", "TCPIP::1.2.3.4::0::SOCKET",
+                  "TCPIP::1.2.3.4::web::SOCKET", "TCPIP::1.2.3.4", "ASRL::INSTR"] {
+            assert!(matches!(parse_resource(r), Resource::Unsupported { .. }), "{r}");
+        }
+    }
+
+    #[test]
+    fn an_idn_reply_splits_into_the_probe_record() {
+        let r = idn_record(" Agilent Technologies,33210A,MY48000299,1.03-1.01-2.00-52-00\n");
+        assert_eq!(r["manufacturer"], "Agilent Technologies");
+        assert_eq!(r["model"], "33210A");
+        assert_eq!(r["serial"], "MY48000299");
+        assert_eq!(r["firmware"], "1.03-1.01-2.00-52-00");
+        assert_eq!(r["raw_idn"], "Agilent Technologies,33210A,MY48000299,1.03-1.01-2.00-52-00");
+        // Short answers fill what is missing exactly as the Python probe did.
+        let r = idn_record("HEWLETT-PACKARD,34401A");
+        assert_eq!((r["serial"].as_str(), r["firmware"].as_str()), (Some(""), Some("")));
+        let r = idn_record("HP3235A");
+        assert_eq!(r["manufacturer"], "HP3235A");
+        assert_eq!(r["model"], "Unknown");
+    }
+
+    #[test]
+    fn an_unsupported_resource_is_an_error_record_not_silence() {
+        let s = crate::settings::Settings::from_ini(crate::settings::CONFIG_INI).unwrap();
+        let r = probe_idn("USB0::0x1AB1::0x04CE::NOPE::INSTR", &s);
+        assert!(r["error"].as_str().unwrap().contains("no such USB instrument"));
+        assert!(write("GPIB0::10::INSTR", "*RST", &s).unwrap_err().contains("linux-gpib"));
+    }
+
+    /// A raw SCPI instrument on loopback: the command arrives newline
+    /// terminated, and the reply is read to its first newline.
+    #[test]
+    fn a_socket_query_is_one_line_each_way() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let (mut conn, _) = listener.accept().unwrap();
+            let mut got = Vec::new();
+            let mut b = [0u8; 1];
+            while !got.ends_with(b"\n") {
+                conn.read_exact(&mut b).unwrap();
+                got.push(b[0]);
+            }
+            conn.write_all(b"RIGOL TECHNOLOGIES,DS1054Z,DS1ZA000,00.04.04\nleftover").unwrap();
+            got
+        });
+        let s = crate::settings::Settings::from_ini(crate::settings::CONFIG_INI).unwrap();
+        let reply = probe_idn(&format!("TCPIP::127.0.0.1::{port}::SOCKET"), &s);
+        assert_eq!(server.join().unwrap(), b"*IDN?\n");
+        assert_eq!(reply["model"], "DS1054Z");
+        assert_eq!(reply["raw_idn"], "RIGOL TECHNOLOGIES,DS1054Z,DS1ZA000,00.04.04");
+    }
+
+    /// After a refused query the queue is drained to its `+0` and nothing past
+    /// it; an instrument that answers nothing is an `Err`, not an empty queue.
+    #[test]
+    fn a_refusal_is_read_back_from_the_error_queue() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            let mut asked = Vec::new();
+            for answer in ["-113,\"Undefined header\"", "-221,\"Settings conflict\"", "+0,\"No error\""] {
+                let (mut conn, _) = listener.accept().unwrap();
+                let mut got = Vec::new();
+                let mut b = [0u8; 1];
+                while !got.ends_with(b"\n") {
+                    conn.read_exact(&mut b).unwrap();
+                    got.push(b[0]);
+                }
+                asked.push(String::from_utf8(got).unwrap());
+                conn.write_all(format!("{answer}\n").as_bytes()).unwrap();
+            }
+            asked
+        });
+        let s = crate::settings::Settings::from_ini(crate::settings::CONFIG_INI).unwrap();
+        let q = read_error_queue(&format!("TCPIP::127.0.0.1::{port}::SOCKET"), &s).unwrap();
+        assert_eq!(q, vec!["-113,\"Undefined header\"", "-221,\"Settings conflict\""]);
+        assert!(server.join().unwrap().iter().all(|c| c == &format!("{}\n", s.error_query)));
+
+        // Nothing listening: the error query fails too, and says so.
+        let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = dead.local_addr().unwrap().port();
+        drop(dead);
+        assert!(read_error_queue(&format!("TCPIP::127.0.0.1::{port}::SOCKET"), &s).is_err());
+    }
+}

@@ -1,5 +1,5 @@
-# plugin:VISA — the VISA instrument agent (`apk-visa`), one container.
-#     COMPOSE_PROFILES=instruments docker compose -f 'PODS/POD:THICK/plugin/plugin:VISA/Docker/docker-compose.yml' up -d --build
+# PLUGIN:VISA — the VISA instrument agent (`apk-visa`), one container.
+#     COMPOSE_PROFILES=instruments docker compose -f 'PODS/POD:THICK/plugin/PLUGIN:VISA/Docker/docker-compose.yml' up -d --build
 # Normally started with the other plugins, by node role (see discovery):
 #     COMPOSE_PROFILES=instruments,control docker compose -f 'PODS/POD:THICK/discovery/Docker/docker-compose.yml' up -d
 #
@@ -11,8 +11,11 @@
 # ⚠️ PUBLISHING TO ITS Write TOPICS EXECUTES SCPI ON REAL HARDWARE. The broker's
 #    loopback-or-authenticated rule is what stands between the LAN and that.
 #
-# THE PYTHON IMAGE: `apk-visa` is a Rust binary, but its probe and its write are
-# `python3 -c` programs over pyvisa, exactly as they were on the node.
+# THE PLAIN PLUGIN IMAGE (plugin-base.yml's `apk-plugins:local`). This ran in
+# `plugins-python` while its probe and write were `python3 -c` programs over
+# pyvisa; both are native Rust now (VXI-11, raw SCPI socket, serial), and every
+# timeout, port and keyword they use is SRC/config.ini's. USB and local-GPIB
+# resources answer a clear error: no USBTMC or linux-gpib backend is carried.
 # HOST NETWORKING: VXI-11 to LAN instruments and E5810 gateways, and the mDNS
 # half of the scan. No capability: TCP and unicast only, and the scan never
 # opens a raw socket (a portmapper knock wedged the gateways — see visa.rs).
@@ -24,9 +27,6 @@ services:
     extends:
       file: "../../../discovery/Docker/plugin-base.yml"
       service: plugin-host
-    build:
-      target: plugins-python
-    image: apk-plugins-python:local
     container_name: Plugin-VISA
     command: ["apk-visa"]
     profiles: [instruments]
@@ -42,6 +42,10 @@ services:
     #   188 ttyUSB (usb-serial) · 166 ttyACM (cdc_acm) · 4:64–67 ttyS0–3
     # ⚠️ NOT `c 4:* rwm`: minors 0–63 of major 4 are the host's virtual consoles.
     device_cgroup_rules:
+      # 180 usbtmc — USB instruments, through the kernel's usbtmc driver
+      - "c 180:* rwm"
+      # 189 usb_device — /dev/bus/usb, for a wedged USB instrument's port reset
+      - "c 189:* rwm"
       - "c 188:* rwm"
       - "c 166:* rwm"
       - "c 4:64 rwm"

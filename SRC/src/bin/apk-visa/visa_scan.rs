@@ -277,7 +277,9 @@ pub(crate) fn spawn(root: PathBuf, mqtt_host: String, mqtt_port: u16, no_scan: b
         // tables as "scanning" rather than last scan's results while this one
         // runs, and it does so on receipt, so it cannot draw them green first.
 
-        let mut counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
+        // No counter: `Dev<id>` is read off each instrument's own address (or
+        // LAN serial) — `apkaudio_bench::dev_id` — so the order a pass hears
+        // instruments in can never swap two of them.
 
         // One physical instrument can be reachable by more than one transport —
         // a Rigol scope answers BOTH `TCPIP::<ip>::INSTR` (VXI-11) and
@@ -299,8 +301,9 @@ pub(crate) fn spawn(root: PathBuf, mqtt_host: String, mqtt_port: u16, no_scan: b
         // TWO STAGES, AND THE SPLIT IS THE WHOLE POINT.
         //
         // This used to be one loop: probe a resource, publish it, probe the
-        // next. The probe is a python3 subprocess with a three-second ceiling,
-        // so twenty-six candidates were a minute and a quarter of strictly
+        // next. The probe was a python3 subprocess with a three-second ceiling
+        // (a native link with its own deadline now, no faster to wait on), so
+        // twenty-six candidates were a minute and a quarter of strictly
         // sequential waiting — and every one of those seconds was spent
         // waiting on a socket, not computing anything.
         //
@@ -319,9 +322,9 @@ pub(crate) fn spawn(root: PathBuf, mqtt_host: String, mqtt_port: u16, no_scan: b
         for (i, (dev, parsed)) in probed.into_iter().enumerate() {
             scan_log(&mqtt_client, "info", format!("[{}/{}] probed {}", i + 1, total, dev));
 
-            // `None` is a probe that never answered — timed out, or python3
-            // could not be run at all. It is not a device saying "not me", and
-            // it is deliberately not logged as one.
+            // `None` is a probe task that died before it could answer. It is
+            // not a device saying "not me", and it is deliberately not logged
+            // as one.
             let Some(parsed) = parsed else {
                 silent.push(dev);
                 continue;
@@ -357,10 +360,9 @@ pub(crate) fn spawn(root: PathBuf, mqtt_host: String, mqtt_port: u16, no_scan: b
                             }
                         }
 
-                        let key = (device_type.clone(), model.clone());
-                        let count = counts.entry(key).or_insert(0);
+                        let count = apkaudio_bench::dev_id::dev_id(&dev, &serial);
                         
-                        let topic_prefix = format!("APK.audio/System/Protocols/visa/Device/{}/{}/Dev{}", device_type.replace(" ", "_"), model.replace(" ", "_"), count);
+                        let topic_prefix = format!("APK.audio/System/Protocols/visa/Device/{}/{}/{}", device_type.replace(" ", "_"), model.replace(" ", "_"), count);
                         scan_topic_to_resource.insert(topic_prefix.clone(), dev.clone());
                         
                         let mut is_online = false;
@@ -430,8 +432,6 @@ pub(crate) fn spawn(root: PathBuf, mqtt_host: String, mqtt_port: u16, no_scan: b
                         super::visa::send_state(&mqtt_client, format!("{}/Write", topic_prefix), true, Vec::<u8>::new());
                         super::visa::send_state(&mqtt_client, format!("{}/Read", topic_prefix), true, Vec::<u8>::new());
                         
-                        *count += 1;
-                        
                         scan_log(&mqtt_client, "ok",
                             format!("identified {} {} at {}", 
                                 merged.get("manufacturer").and_then(|m| m.as_str()).unwrap_or("?"),
@@ -461,13 +461,14 @@ pub(crate) fn spawn(root: PathBuf, mqtt_host: String, mqtt_port: u16, no_scan: b
         // Nothing is trusted here — a remembered address still has to answer
         // `*IDN?` for itself before it is published.
         //
-        // ⚠️ NEVER ASRL. The warm start probes through pyvisa, which opens a
-        // serial port at 9600-8N1 — garbage to the bench's 7E 34401As, which
-        // beep an error for every line — and by its /dev path, which in a
+        // ⚠️ NEVER ASRL. The warm start used to probe through pyvisa, which
+        // opened a serial port at 9600-8N1 — garbage to the bench's 7E 34401As,
+        // which beep an error for every line — and by its /dev path, which in a
         // container is not the node (APK_SERIAL_DEV_DIR is). A remembered
         // serial resource was then also "already asked", so the hunter below
-        // skipped it and the meters went stale after one pass. Serial is the
-        // hunter's alone, every pass.
+        // skipped it and the meters went stale after one pass. The probe hands
+        // ASRL to the hunter now, but the second half still holds: serial is
+        // the hunter's pass alone, every pass.
         let warm: Vec<String> = known_resources
             .iter()
             .filter(|r| !r.trim().is_empty() && !r.starts_with("ASRL"))
@@ -512,11 +513,12 @@ pub(crate) fn spawn(root: PathBuf, mqtt_host: String, mqtt_port: u16, no_scan: b
         let already: std::collections::HashSet<&String> = warm.iter().collect();
         let devices: Vec<String> = devices.into_iter().filter(|d| !already.contains(d)).collect();
 
-        // ASRL never goes through the python probe: pyvisa opens a serial port
-        // at its 9600-8N1 default and asks once, so an instrument on any other
-        // line settings comes back a confident "no identity". The hunter below
-        // negotiates baud, framing and flow control instead, and publishes a row
-        // either way — see serial_publish.
+        // ASRL never goes through the `*IDN?` probe lanes: pyvisa opened a
+        // serial port at its 9600-8N1 default and asked once, so an instrument
+        // on any other line settings came back a confident "no identity". The
+        // hunter below negotiates baud, framing and flow control instead (or
+        // uses the declared settings), and publishes a row either way — see
+        // serial_publish.
         let (serial, devices): (Vec<String>, Vec<String>) =
             devices.into_iter().partition(|d| d.starts_with("ASRL"));
 
@@ -530,7 +532,7 @@ pub(crate) fn spawn(root: PathBuf, mqtt_host: String, mqtt_port: u16, no_scan: b
                 apkaudio_visa::serial_hunter::hunt).await.unwrap_or_default();
             let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH)
                 .map(|d| d.as_secs()).unwrap_or(0);
-            for row in apkaudio_visa::serial_publish::rows_for(found, &mut counts, now) {
+            for row in apkaudio_visa::serial_publish::rows_for(found, now) {
                 scan_topic_to_resource.insert(row.topic_prefix.clone(), row.resource.clone());
                 let mut doc = apkaudio_bench::device_doc::from_pairs(row.fields.iter().map(|(k, v)| (*k, v.clone())));
                 if apkaudio_bench::device_doc::text(&doc, "connected") == "1" {
@@ -570,11 +572,10 @@ pub(crate) fn spawn(root: PathBuf, mqtt_host: String, mqtt_port: u16, no_scan: b
             gateway_listings.extend(fresh);
         }
         for d in declared {
-            let count = counts.entry((d.dtype.clone(), d.model.clone())).or_insert(0);
+            let count = apkaudio_bench::dev_id::dev_id(&d.resource, "");
             let topic_prefix = format!(
-                "APK.audio/System/Protocols/visa/Device/{}/{}/Dev{}",
+                "APK.audio/System/Protocols/visa/Device/{}/{}/{}",
                 d.dtype.replace(' ', "_"), d.model.replace(' ', "_"), count);
-            *count += 1;
             scan_topic_to_resource.insert(topic_prefix.clone(), d.resource.clone());
             if d.listen_only {
                 listen_only.lock().unwrap().insert(d.resource.clone());
@@ -673,9 +674,8 @@ pub(crate) fn spawn(root: PathBuf, mqtt_host: String, mqtt_port: u16, no_scan: b
             let bus = apkaudio_visa::scanner::gpib_behind_gateway(&resource)
                 .map(|(_, d)| d)
                 .unwrap_or_default();
-            let count = counts.entry(("Unknown".to_string(), "Unknown".to_string())).or_insert(0);
-            let topic_prefix = format!("APK.audio/System/Protocols/visa/Device/Unknown/Unknown/Dev{count}");
-            *count += 1;
+            let count = apkaudio_bench::dev_id::dev_id(&resource, "");
+            let topic_prefix = format!("APK.audio/System/Protocols/visa/Device/Unknown/Unknown/{count}");
             scan_topic_to_resource.insert(topic_prefix.clone(), resource.clone());
             let now = apkaudio_bench::device_doc::now_secs();
             let mut pairs: Vec<(&str, String)> = [
@@ -725,8 +725,14 @@ pub(crate) fn spawn(root: PathBuf, mqtt_host: String, mqtt_port: u16, no_scan: b
         for prefix in &unpublished {
             let recent = apkaudio_bench::device_doc::get(prefix)
                 .is_some_and(|doc| apkaudio_bench::device_doc::is_fresh(&doc, now));
+            // REPLACED IS NOT MISSED. A row whose resource this pass published
+            // under ANOTHER prefix — `Dev0` renamed `Dev716` — is that same
+            // instrument's old name. Keeping it "recent" would leave the
+            // heartbeat re-verifying it for ever, one box under two topics.
+            let superseded = previous.get(prefix)
+                .is_some_and(|r| !r.is_empty() && scan_topic_to_resource.values().any(|now| now == r));
             match previous.get(prefix) {
-                Some(resource) if recent && !resource.is_empty() => {
+                Some(resource) if recent && !resource.is_empty() && !superseded => {
                     if let Some(doc) = apkaudio_bench::device_doc::distrust(prefix) {
                         super::visa::send_state(&mqtt_client, prefix.clone(), true, doc.into_bytes());
                     }

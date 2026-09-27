@@ -1,0 +1,332 @@
+// Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
+// MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
+//! The VXI-11 client against itself and against a tiny in-test gateway.
+//!
+//! The fake gateway is the point: every rule in the module header is a
+//! failure that happened on a real E5810, and each gets a test that stages it
+//! — the late reply, the read that never comes back, the refused link.
+
+use super::*;
+use std::net::{TcpListener, UdpSocket};
+use std::sync::{Arc, Mutex};
+
+fn settings(extra: &str) -> Settings {
+    Settings::from_layers(crate::settings::CONFIG_INI, &format!("[visa]\n{extra}")).unwrap()
+}
+
+// ── XDR ────────────────────────────────────────────────────────────────────
+
+#[test]
+fn xdr_words_are_big_endian_and_opaque_is_padded_to_four() {
+    let bytes = XdrWriter::new().u32(0x0102_0304).i32(-2).bool(true).opaque(b"gpib7,5").bytes();
+    assert_eq!(&bytes[0..4], &[1, 2, 3, 4]);
+    assert_eq!(&bytes[4..8], &(-2i32).to_be_bytes());
+    assert_eq!(&bytes[8..12], &[0, 0, 0, 1]);
+    assert_eq!(&bytes[12..16], &[0, 0, 0, 7]);
+    assert_eq!(&bytes[16..23], b"gpib7,5");
+    assert_eq!(&bytes[23..24], &[0], "7 bytes pad to 8");
+    assert_eq!(bytes.len(), 24);
+
+    let mut r = XdrReader::new(&bytes);
+    assert_eq!(r.u32().unwrap(), 0x0102_0304);
+    assert_eq!(r.i32().unwrap(), -2);
+    assert_eq!(r.u32().unwrap(), 1);
+    assert_eq!(r.opaque().unwrap(), b"gpib7,5");
+    assert!(r.rest().is_empty());
+    // Exact multiples of four carry no padding.
+    assert_eq!(XdrWriter::new().opaque(b"inst").bytes().len(), 8);
+    assert_eq!(XdrWriter::new().opaque(b"").bytes().len(), 4);
+}
+
+#[test]
+fn a_short_or_lying_reply_is_an_error_not_a_panic() {
+    assert!(XdrReader::new(&[0, 0]).u32().is_err());
+    // Claims 100 bytes of opaque, carries 2.
+    let lying = XdrWriter::new().u32(100).bytes();
+    let mut with_tail = lying.clone();
+    with_tail.extend_from_slice(&[1, 2]);
+    assert!(XdrReader::new(&with_tail).opaque().is_err());
+    assert!(reply_results(&[0, 0, 0, 1]).is_err());
+}
+
+#[test]
+fn a_call_carries_program_version_procedure_and_null_auth() {
+    let msg = call_message(42, DEVICE_CORE, DEVICE_CORE_VERSION, CREATE_LINK, &[9, 9, 9, 9]);
+    let mut r = XdrReader::new(&msg);
+    let words: Vec<u32> = (0..10).map(|_| r.u32().unwrap()).collect();
+    assert_eq!(words, vec![42, MSG_CALL, RPC_VERSION, 395_183, 1, 10, 0, 0, 0, 0]);
+    assert_eq!(r.rest(), &[9, 9, 9, 9]);
+    let framed = record(&msg);
+    assert_eq!(u32::from_be_bytes(framed[0..4].try_into().unwrap()), LAST_FRAGMENT | msg.len() as u32);
+}
+
+/// An accepted reply: xid, REPLY, MSG_ACCEPTED, a verifier, SUCCESS, results.
+fn reply(xid: u32, results: &[u8]) -> Vec<u8> {
+    let mut m = XdrWriter::new().u32(xid).u32(MSG_REPLY).u32(MSG_ACCEPTED).u32(AUTH_NONE).opaque(b"verf").u32(ACCEPT_SUCCESS).bytes();
+    m.extend_from_slice(results);
+    m
+}
+
+#[test]
+fn reply_results_skip_the_verifier_and_refuse_a_denial() {
+    let r = reply(7, &[0, 0, 0, 5]);
+    assert_eq!(reply_xid(&r), Some(7));
+    assert_eq!(reply_results(&r).unwrap(), &[0, 0, 0, 5]);
+    let denied = XdrWriter::new().u32(7).u32(MSG_REPLY).u32(1).u32(0).bytes();
+    assert!(matches!(reply_results(&denied), Err(Vxi11Error::Rpc(_))));
+    let garbage_args = XdrWriter::new().u32(7).u32(MSG_REPLY).u32(MSG_ACCEPTED).u32(0).opaque(b"").u32(4).bytes();
+    assert!(matches!(reply_results(&garbage_args), Err(Vxi11Error::Rpc(_))));
+}
+
+#[test]
+fn a_device_error_says_what_it_means() {
+    let stuck = Vxi11Error::Device { op: "create_link", code: error_code::DEVICE_NOT_ACCESSIBLE };
+    assert!(stuck.suggests_stuck_lock());
+    assert_eq!(stuck.to_string(), "create_link error 3");
+    assert!(Vxi11Error::Device { op: "read", code: error_code::IO_ERROR }.suggests_stuck_lock());
+    assert!(!Vxi11Error::Device { op: "read", code: error_code::IO_TIMEOUT }.suggests_stuck_lock());
+    assert!(Vxi11Error::Device { op: "read", code: error_code::IO_TIMEOUT }.is_timeout());
+    assert!(!Vxi11Error::TimedOut.suggests_stuck_lock());
+}
+
+// ── the fake gateway ───────────────────────────────────────────────────────
+
+/// What the fake does with one call: the frames to send back, in order.
+type Script = dyn Fn(u32, u32, &[u8]) -> Vec<Vec<u8>> + Send + Sync;
+
+/// One connection's worth of VXI-11 on loopback. Every procedure called is
+/// logged, in order, so a test can see the teardown happened.
+fn fake_gateway(script: Box<Script>) -> (u16, Arc<Mutex<Vec<u32>>>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        let Ok((mut conn, _)) = listener.accept() else { return };
+        loop {
+            let mut mark = [0u8; 4];
+            if conn.read_exact(&mut mark).is_err() {
+                return;
+            }
+            let len = (u32::from_be_bytes(mark) & FRAGMENT_LENGTH) as usize;
+            let mut body = vec![0u8; len];
+            if conn.read_exact(&mut body).is_err() {
+                return;
+            }
+            let word = |i: usize| u32::from_be_bytes(body[i * 4..i * 4 + 4].try_into().unwrap());
+            let (xid, proc_) = (word(0), word(5));
+            seen.lock().unwrap().push(proc_);
+            for frame in script(xid, proc_, &body[40..]) {
+                if conn.write_all(&frame).is_err() {
+                    return;
+                }
+            }
+        }
+    });
+    (port, log)
+}
+
+fn ok_link() -> Vec<u8> {
+    XdrWriter::new().i32(0).i32(77).u32(0).u32(1024).bytes()
+}
+
+fn ok_error() -> Vec<u8> {
+    XdrWriter::new().i32(0).bytes()
+}
+
+fn ok_write(n: u32) -> Vec<u8> {
+    XdrWriter::new().i32(0).u32(n).bytes()
+}
+
+fn read_reply(reason: u32, data: &[u8]) -> Vec<u8> {
+    XdrWriter::new().i32(0).u32(reason).opaque(data).bytes()
+}
+
+/// A portmapper on loopback UDP that says DEVICE_CORE is on `tcp_port`.
+fn fake_portmapper(tcp_port: u16) -> u16 {
+    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let port = socket.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        let mut buf = [0u8; 512];
+        while let Ok((len, from)) = socket.recv_from(&mut buf) {
+            let word = |i: usize| u32::from_be_bytes(buf[i * 4..i * 4 + 4].try_into().unwrap());
+            if len < 56 || word(3) != PMAP_PROG || word(5) != PMAPPROC_GETPORT || word(10) != DEVICE_CORE {
+                continue;
+            }
+            let _ = socket.send_to(&reply(word(0), &XdrWriter::new().u32(tcp_port as u32).bytes()), from);
+        }
+    });
+    port
+}
+
+/// One `*IDN?` to `gpib7,5` on loopback; `s` says which port (portmapper or
+/// fallback) the fake gateway is on.
+fn exchange_to(s: &Settings, want_reply: bool, clear: bool) -> Result<String, Vxi11Error> {
+    let deadline = Instant::now() + s.probe_deadline;
+    exchange(
+        &Exchange {
+            host: "127.0.0.1",
+            device: "gpib7,5",
+            command: "*IDN?",
+            want_reply,
+            io_timeout: s.probe_io_timeout,
+            deadline,
+            clear_on_failure: clear,
+        },
+        s,
+    )
+}
+
+#[test]
+fn the_portmapper_names_the_core_port() {
+    let pm = fake_portmapper(4321);
+    assert_eq!(portmapper_getport("127.0.0.1", pm, Duration::from_millis(500)), Some(4321));
+    // Nobody home: no answer, and the caller falls back.
+    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent_port = silent.local_addr().unwrap().port();
+    assert_eq!(portmapper_getport("127.0.0.1", silent_port, Duration::from_millis(100)), None);
+}
+
+#[test]
+fn a_query_creates_writes_reads_and_destroys_the_link() {
+    let (port, log) = fake_gateway(Box::new(|xid, proc_, args| {
+        let r = match proc_ {
+            CREATE_LINK => {
+                // The device named by the resource, not a blanket inst0.
+                assert_eq!(XdrReader::new(&args[12..]).opaque().unwrap(), b"gpib7,5");
+                ok_link()
+            }
+            DEVICE_WRITE => {
+                let mut a = XdrReader::new(args);
+                assert_eq!(a.i32().unwrap(), 77);
+                let (_io, _lock, flags) = (a.u32().unwrap(), a.u32().unwrap(), a.u32().unwrap());
+                assert_eq!(flags & FLAG_END, FLAG_END);
+                assert_eq!(a.opaque().unwrap(), b"*IDN?\n");
+                ok_write(6)
+            }
+            // Two reads: the reply arrives in two pieces, END on the second.
+            DEVICE_READ if xid % 2 == 1 => read_reply(0, b"HEWLETT-PACKARD,34401A,"),
+            DEVICE_READ => read_reply(REASON_END, b"0,11-5-2\n"),
+            DESTROY_LINK => ok_error(),
+            other => panic!("unexpected procedure {other}"),
+        };
+        vec![record(&reply(xid, &r))]
+    }));
+    let pm = fake_portmapper(port);
+    let s = settings(&format!("portmapper_port = {pm}\n"));
+    assert_eq!(exchange_to(&s, true, false).unwrap(), "HEWLETT-PACKARD,34401A,0,11-5-2");
+    assert_eq!(*log.lock().unwrap(), vec![CREATE_LINK, DEVICE_WRITE, DEVICE_READ, DEVICE_READ, DESTROY_LINK]);
+}
+
+/// THE E5810 BUG, STAGED. The read's answer is preceded by a late reply to
+/// the write — same connection, an older xid. It must be skipped, not taken.
+#[test]
+fn a_late_reply_to_an_earlier_call_is_skipped() {
+    let (port, _log) = fake_gateway(Box::new(|xid, proc_, _| match proc_ {
+        CREATE_LINK => vec![record(&reply(xid, &ok_link()))],
+        DEVICE_WRITE => vec![record(&reply(xid, &ok_write(6)))],
+        DEVICE_READ => vec![
+            record(&reply(xid - 1, &read_reply(REASON_END, b"STALE,WRONG\n"))),
+            record(&reply(xid, &read_reply(REASON_END, b"RIGHT,ONE\n"))),
+        ],
+        _ => vec![record(&reply(xid, &ok_error()))],
+    }));
+    let s = settings(&format!("vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\n"));
+    assert_eq!(exchange_to(&s, true, false).unwrap(), "RIGHT,ONE");
+}
+
+/// A reply split across several record fragments is one reply.
+#[test]
+fn a_fragmented_reply_is_reassembled() {
+    let (port, _log) = fake_gateway(Box::new(|xid, proc_, _| {
+        let body = match proc_ {
+            CREATE_LINK => ok_link(),
+            DEVICE_WRITE => ok_write(6),
+            DEVICE_READ => read_reply(REASON_END, b"SPLIT,ACROSS,FRAGMENTS\n"),
+            _ => ok_error(),
+        };
+        let whole = reply(xid, &body);
+        let (a, b) = whole.split_at(10);
+        let mut first = (a.len() as u32).to_be_bytes().to_vec();
+        first.extend_from_slice(a);
+        let mut last = (LAST_FRAGMENT | b.len() as u32).to_be_bytes().to_vec();
+        last.extend_from_slice(b);
+        vec![first, last]
+    }));
+    let s = settings(&format!("vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\n"));
+    assert_eq!(exchange_to(&s, true, false).unwrap(), "SPLIT,ACROSS,FRAGMENTS");
+}
+
+/// A read that never comes back: the exchange ends at its deadline — and the
+/// link is STILL destroyed, which is the whole reason this client exists.
+#[test]
+fn a_read_that_never_answers_times_out_and_still_destroys_the_link() {
+    let (port, log) = fake_gateway(Box::new(|xid, proc_, _| match proc_ {
+        CREATE_LINK => vec![record(&reply(xid, &ok_link()))],
+        DEVICE_WRITE => vec![record(&reply(xid, &ok_write(6)))],
+        DEVICE_READ => vec![],
+        _ => vec![record(&reply(xid, &ok_error()))],
+    }));
+    let s = settings(&format!(
+        "vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\nprobe_deadline_ms = 400\n\
+         probe_io_timeout_ms = 100\ngateway_margin_ms = 100\ndestroy_timeout_ms = 500\n"
+    ));
+    let started = Instant::now();
+    let err = exchange_to(&s, true, false).unwrap_err();
+    assert!(err.is_timeout(), "{err}");
+    assert!(started.elapsed() < s.probe_deadline + s.destroy_timeout, "outlived its deadline: {:?}", started.elapsed());
+    assert_eq!(log.lock().unwrap().last(), Some(&DESTROY_LINK));
+}
+
+/// pyvisa's habit, kept on its path: a failed exchange clears the device
+/// before the teardown.
+#[test]
+fn a_failed_exchange_clears_the_device_when_asked_to() {
+    let (port, log) = fake_gateway(Box::new(|xid, proc_, _| {
+        let r = match proc_ {
+            CREATE_LINK => ok_link(),
+            DEVICE_WRITE => ok_write(6),
+            DEVICE_READ => XdrWriter::new().i32(error_code::IO_ERROR).u32(0).opaque(b"").bytes(),
+            _ => ok_error(),
+        };
+        vec![record(&reply(xid, &r))]
+    }));
+    let s = settings(&format!("vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\n"));
+    let err = exchange_to(&s, true, true).unwrap_err();
+    assert_eq!(err.to_string(), "read error 17");
+    assert_eq!(*log.lock().unwrap(), vec![CREATE_LINK, DEVICE_WRITE, DEVICE_READ, DEVICE_CLEAR, DESTROY_LINK]);
+}
+
+/// A refused link has nothing to destroy, and says why in pyvisa's terms.
+#[test]
+fn a_refused_link_is_reported_and_nothing_is_destroyed() {
+    let (port, log) = fake_gateway(Box::new(|xid, _, _| {
+        vec![record(&reply(xid, &XdrWriter::new().i32(error_code::DEVICE_NOT_ACCESSIBLE).i32(0).u32(0).u32(0).bytes()))]
+    }));
+    let s = settings(&format!("vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\n"));
+    let err = exchange_to(&s, true, true).unwrap_err();
+    assert!(err.suggests_stuck_lock());
+    std::thread::sleep(Duration::from_millis(50));
+    assert_eq!(*log.lock().unwrap(), vec![CREATE_LINK]);
+}
+
+/// A write without `?` reads nothing back.
+#[test]
+fn a_set_is_written_and_not_read() {
+    let (port, log) = fake_gateway(Box::new(|xid, proc_, _| {
+        let r = match proc_ {
+            CREATE_LINK => ok_link(),
+            DEVICE_WRITE => ok_write(6),
+            _ => ok_error(),
+        };
+        vec![record(&reply(xid, &r))]
+    }));
+    let s = settings(&format!("vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\n"));
+    assert_eq!(exchange_to(&s, false, false).unwrap(), "");
+    assert_eq!(*log.lock().unwrap(), vec![CREATE_LINK, DEVICE_WRITE, DESTROY_LINK]);
+}
+
+#[test]
+fn invalid_utf8_is_dropped_and_the_terminator_trimmed() {
+    assert_eq!(decode_reply(b"  AB\xffC\r\n"), "ABC");
+}

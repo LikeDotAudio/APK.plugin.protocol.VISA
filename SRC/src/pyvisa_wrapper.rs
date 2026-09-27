@@ -77,9 +77,9 @@ pub fn execute_query(py: Python<'_>, resource_name: &str, command: &str) -> PyRe
 ///
 /// SCPI answers `0,"No error"`, and instruments that sign the code answer
 /// `+0,"No error"` — Rust's integer parse accepts the sign, so both read as 0.
-/// `None` means the reply was not an error-queue reply at all.
-#[cfg(any(feature = "python", test))]
-fn error_code(reply: &str) -> Option<i64> {
+/// `None` means the reply was not an error-queue reply at all. Not gated:
+/// `instrument::read_error_queue` drains with it after a failed Write.
+pub fn error_code(reply: &str) -> Option<i64> {
     reply.trim().split(',').next()?.trim().parse::<i64>().ok()
 }
 

@@ -22,7 +22,6 @@
 
 use crate::known_devices;
 use crate::serial_hunter::{SerialFinding, Status};
-use std::collections::HashMap;
 
 /// One device's worth of retained topics, ready to publish.
 #[derive(Debug, Clone)]
@@ -48,22 +47,20 @@ const MUTE_CATEGORY: &str = "Serial Port";
 
 /// Build the rows for a scan's worth of findings.
 ///
-/// `counts` is the scan's shared `Dev<n>` allocator and is advanced here, so
-/// serial devices interleave correctly with the ones the sweep found.
+/// Each row is `Dev<node>` — named for its port (see `apkaudio_bench::dev_id`),
+/// so a port's topic never moves between passes.
 pub fn rows_for(
     findings: Vec<SerialFinding>,
-    counts: &mut HashMap<(String, String), usize>,
     now: u64,
 ) -> Vec<SerialRow> {
     findings
         .into_iter()
-        .map(|finding| row_for(finding, counts, now))
+        .map(|finding| row_for(finding, now))
         .collect()
 }
 
 fn row_for(
     finding: SerialFinding,
-    counts: &mut HashMap<(String, String), usize>,
     now: u64,
 ) -> SerialRow {
     let identified = finding.status == Status::Identified;
@@ -87,16 +84,13 @@ fn row_for(
         None => finding.path.trim_start_matches("/dev/").to_string(),
     };
 
-    let count = counts
-        .entry((device_type.clone(), model.clone()))
-        .or_insert(0);
+    let count = apkaudio_bench::dev_id::dev_id(&finding.resource, "");
     let topic_prefix = format!(
-        "APK.audio/System/Protocols/visa/Device/{}/{}/Dev{}",
+        "APK.audio/System/Protocols/visa/Device/{}/{}/{}",
         device_type.replace(' ', "_"),
         model.replace(' ', "_"),
         count
     );
-    *count += 1;
 
     let mut fields: Vec<(&'static str, String)> = vec![
         ("resource", finding.resource.clone()),

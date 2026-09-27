@@ -14,32 +14,44 @@ use std::time::Duration;
 use std::fs;
 use std::io::{Read, Write};
 
-/// How many TCP connects may be in flight at once, across the whole sweep.
-///
-/// THIS NUMBER IS THE WHOLE SAFETY ARGUMENT AND IT HAS NOT CHANGED.
-///
-/// The first version of this sweep spawned one thread per address — 254 at once
-/// — and under that burst the OS and the switch drop enough SYNs that live
-/// instruments are missed: a Rigol at .161 answers port 111 in 25ms when probed
-/// alone, yet never appeared in a scan. A missed instrument is worse than a
-/// slow scan and it fails silently: the device simply is not in the list.
-///
-/// What changed is what a slot HOLDS. It used to be a thread that probed four
-/// ports one after another, so the in-flight connect count wandered between 1
-/// and 48 depending on how many probes happened to be mid-timeout. A slot is
-/// now exactly one connect, so 48 means 48 — the bound is tighter than it was,
-/// not looser, while the sweep is doing strictly more at any given instant.
-const MAX_IN_FLIGHT: usize = 48;
+use crate::settings::settings;
 
-/// 200ms was too tight under a 254-way burst; see the concurrency note above.
-const CONNECT_TIMEOUT: Duration = Duration::from_millis(600);
+// THE NUMBERS THIS SWEEP RUNS ON ARE `config.ini`'s (`[visa] sweep_*`,
+// `socket_ports`, `gateway_*`), read through `settings()`. They were literals
+// here; the reasons they have the values they do stayed with them:
+//
+// `sweep_in_flight` — how many TCP connects may be in flight at once, across
+// the whole sweep. THIS NUMBER IS THE WHOLE SAFETY ARGUMENT.
+//
+// The first version of this sweep spawned one thread per address — 254 at once
+// — and under that burst the OS and the switch drop enough SYNs that live
+// instruments are missed: a Rigol at .161 answers port 111 in 25ms when probed
+// alone, yet never appeared in a scan. A missed instrument is worse than a
+// slow scan and it fails silently: the device simply is not in the list.
+//
+// A slot HOLDS exactly one connect, so the number means what it says. It
+// used to be a thread that probed four ports one after another, and the
+// in-flight connect count wandered between 1 and the limit depending on how
+// many were mid-timeout.
+//
+// `sweep_connect_timeout_ms` — 200 ms was too tight under a 254-way burst.
 
-/// The ports one address is asked about. Independent questions, every one of
-/// them: whether a host speaks VXI-11 tells you nothing about whether it also
+/// The ports one address is asked about: the portmapper, the raw SCPI
+/// sockets, the gateway's web page. Independent questions, every one of them:
+/// whether a host speaks VXI-11 tells you nothing about whether it also
 /// listens on a raw SCPI socket or serves a gateway page.
-const PROBE_PORTS: [u16; 4] = [111, 5025, 5555, 80];
+fn probe_ports() -> Vec<u16> {
+    let s = settings();
+    let mut ports = vec![s.portmapper_port];
+    for p in s.socket_fallback_ports.iter().chain(&s.socket_ports).chain([&s.gateway_http_port]) {
+        if !ports.contains(p) {
+            ports.push(*p);
+        }
+    }
+    ports
+}
 
-/// Run `job` over `work` with at most `MAX_IN_FLIGHT` running at once.
+/// Run `job` over `work` with at most `sweep_in_flight` running at once.
 ///
 /// A rolling pool, NOT the chunked join this replaced. The old code collected
 /// 48 handles and then joined all 48 before starting the 49th, which makes the
@@ -59,7 +71,7 @@ where
     queue.lock().unwrap().reverse();
 
     let out: Arc<Mutex<Vec<(usize, R)>>> = Arc::new(Mutex::new(Vec::new()));
-    let workers = MAX_IN_FLIGHT.min(queue.lock().unwrap().len().max(1));
+    let workers = settings().sweep_in_flight.max(1).min(queue.lock().unwrap().len().max(1));
 
     let mut handles = Vec::new();
     for _ in 0..workers {
@@ -84,69 +96,46 @@ where
     results.into_iter().map(|(_, r)| r).collect()
 }
 
-fn check_vxi11_udp(ip: &str) -> Option<u16> {
-    let socket = std::net::UdpSocket::bind("0.0.0.0:0").ok()?;
-    socket.set_read_timeout(Some(Duration::from_millis(200))).ok()?;
-    socket.set_write_timeout(Some(Duration::from_millis(200))).ok()?;
-
-    let mut req = Vec::with_capacity(56);
-    req.extend_from_slice(&0x12345678u32.to_be_bytes()); // XID
-    req.extend_from_slice(&0u32.to_be_bytes());          // CALL
-    req.extend_from_slice(&2u32.to_be_bytes());          // RPC vers 2
-    req.extend_from_slice(&100000u32.to_be_bytes());     // PMAPPROG
-    req.extend_from_slice(&2u32.to_be_bytes());          // PMAPVERS
-    req.extend_from_slice(&3u32.to_be_bytes());          // PMAPPROC_GETPORT
-    req.extend_from_slice(&0u32.to_be_bytes());          // auth null
-    req.extend_from_slice(&0u32.to_be_bytes());
-    req.extend_from_slice(&0u32.to_be_bytes());          // verf null
-    req.extend_from_slice(&0u32.to_be_bytes());
-    req.extend_from_slice(&395183u32.to_be_bytes());     // DEVICE_CORE
-    req.extend_from_slice(&1u32.to_be_bytes());          // vers 1
-    req.extend_from_slice(&6u32.to_be_bytes());          // IPPROTO_TCP
-    req.extend_from_slice(&0u32.to_be_bytes());          // port 0
-
-    let target = format!("{}:111", ip);
-    socket.send_to(&req, &target).ok()?;
-
-    let mut buf = [0u8; 512];
-    let (len, _) = socket.recv_from(&mut buf).ok()?;
-    if len >= 28 {
-        let port = u32::from_be_bytes([buf[len - 4], buf[len - 3], buf[len - 2], buf[len - 1]]);
-        if port > 0 && port < 65536 {
-            return Some(port as u16);
-        }
-    }
-    None
-}
-
+/// Does `ip` answer on `port`? The portmapper is asked its GETPORT over UDP
+/// first — the one datagram a VXI-11 client sends anyway — and only a host
+/// that does not answer that is knocked on over TCP.
 fn port_open(ip: &str, port: u16) -> bool {
-    if port == 111 && check_vxi11_udp(ip).is_some() {
+    let s = settings();
+    if port == s.portmapper_port
+        && crate::vxi11::portmapper_getport(ip, port, s.sweep_portmapper_timeout).is_some()
+    {
         return true;
     }
     let Ok(addr) = format!("{}:{}", ip, port).parse() else { return false };
-    std::net::TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT).is_ok()
+    std::net::TcpStream::connect_timeout(&addr, s.sweep_connect_timeout).is_ok()
 }
 
-/// One HTTP GET against port 80, the whole response as text, or `None` when
-/// nothing answered.
-fn http_get(ip: &str, path: &str, read_timeout: Duration) -> Option<String> {
-    let addr = format!("{}:80", ip).parse().ok()?;
-    let mut stream = std::net::TcpStream::connect_timeout(&addr, Duration::from_millis(1500)).ok()?;
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(1500)));
+/// One HTTP GET against the gateway web port, the whole response as text, or
+/// `None` when nothing answered.
+pub(crate) fn http_get(ip: &str, path: &str, read_timeout: Duration) -> Option<String> {
+    let s = settings();
+    let addr = std::net::ToSocketAddrs::to_socket_addrs(&(ip, s.gateway_http_port)).ok()?.next()?;
+    let mut stream = std::net::TcpStream::connect_timeout(&addr, s.gateway_http_connect_timeout).ok()?;
+    let _ = stream.set_write_timeout(Some(s.gateway_http_connect_timeout));
     let _ = stream.set_read_timeout(Some(read_timeout));
     let req = format!("GET {path} HTTP/1.1\r\nHost: {ip}\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
     let mut raw = Vec::new();
-    let _ = stream.read_to_end(&mut raw);
-    if raw.is_empty() {
+    // A PAGE CUT OFF BY THE READ TIMEOUT IS NO ANSWER, not a short page. A busy
+    // E5810 (a scope screen dump on its one bus) took 4.9 s to serve the find
+    // page; the first 4 s of it carried no `<select name="devices">`, so the
+    // truncated page parsed as "NOT A GATEWAY" and every scan after a VISA
+    // restart skipped the whole bus — the 66000A modules bounced every write.
+    // `Connection: close` ends a whole page at EOF, which is Ok here.
+    if stream.read_to_end(&mut raw).is_err() || raw.is_empty() {
         return None;
     }
     Some(String::from_utf8_lossy(&raw).into_owned())
 }
 
-/// The E5810's bus-find page: the gateway walks its GPIB bus (about 0.2 s) and
-/// lists what answered as `<select name="devices"><option>gpib7,N…`.
-const FIND_PAGE: &str = "/html/instrumentspage.html?whichbutton=find&timeout=2";
+// The E5810's bus-find page (`gateway_find_page`): the gateway walks its GPIB
+// bus (about 0.2 s) and lists what answered as
+// `<select name="devices"><option>gpib7,N…`.
 
 /// Read a gateway's instrument page.
 ///
@@ -206,13 +195,14 @@ pub fn gateway_listing(ip: &str) -> Option<Vec<String>> {
 }
 
 /// The same question, keeping "did not answer" apart from "is not a gateway".
-/// `Err(())` — no HTTP answer after two tries. That is NOT evidence the host
+/// `Err(())` — no HTTP answer after `gateway_find_tries` tries. That is NOT evidence the host
 /// is not a gateway: a busy E5810 (two probers on its one bus) misses a page
 /// fetch, and treating that as "not a gateway" dropped all six instruments
 /// behind .222 from a scan whose own gateway hunt found them seconds later.
 pub fn gateway_answer(ip: &str) -> Result<Option<Vec<String>>, ()> {
-    for _ in 0..2 {
-        if let Some(html) = http_get(ip, FIND_PAGE, Duration::from_millis(4000)) {
+    let s = settings();
+    for _ in 0..s.gateway_find_tries.max(1) {
+        if let Some(html) = http_get(ip, &s.gateway_find_page, s.gateway_find_timeout) {
             return Ok(parse_gateway_page(&html));
         }
     }
@@ -344,7 +334,7 @@ fn scrape_gateway(ip: &str) -> Option<Vec<String>> {
         // A gateway holding a stuck VXI-11 lock finds nothing. Expire the
         // locks — only now that the host is KNOWN to be a gateway; this used
         // to be sent to every web server on the subnet — and ask once more.
-        let _ = http_get(ip, "/html/instrumentspage.html?whichbutton=toexpire", Duration::from_millis(1500));
+        crate::instrument::expire_gateway_locks(ip, settings());
         listing = gateway_listing(ip).unwrap_or_default();
     }
     let found = gateway_candidates(ip, Some(&listing));
@@ -359,8 +349,11 @@ pub fn hunt_for_devices() -> Vec<String> {
     let mut resources: Vec<String> = Vec::new();
 
     println!("🔎 [VISA-RUST] Initiating Subnet VXI-11 Gateway Hunt...");
+    let s = settings();
     let Ok(socket) = std::net::UdpSocket::bind("0.0.0.0:0") else { return resources };
-    if socket.connect("8.8.8.8:80").is_err() {
+    // Nothing is sent: a connected UDP socket only asks the routing table
+    // which local address would carry it.
+    if socket.connect(s.route_probe.as_str()).is_err() {
         return resources;
     }
     let Ok(local_addr) = socket.local_addr() else { return resources };
@@ -370,10 +363,9 @@ pub fn hunt_for_devices() -> Vec<String> {
     let subnet = format!("{}.{}.{}", octets[0], octets[1], octets[2]);
 
     let mut subnets = vec![subnet];
-    for default_sub in ["192.168.1", "192.168.0", "192.168.32"] {
-        let s = default_sub.to_string();
-        if !subnets.contains(&s) {
-            subnets.push(s);
+    for extra in &s.sweep_subnets {
+        if !subnets.contains(extra) {
+            subnets.push(extra.clone());
         }
     }
 
@@ -401,20 +393,21 @@ pub fn hunt_for_devices() -> Vec<String> {
         }
     }
 
-    // ONE ADDRESS IS FOUR PROBES, AND THEY ARE FOUR PIECES OF WORK.
+    // ONE ADDRESS IS SEVERAL PROBES, AND THEY ARE SEVERAL PIECES OF WORK.
     //
     // The unit of work used to be an address, which meant one thread walked
     // 111 → 5025 → 5555 → 80 in sequence. A dead address therefore cost four
-    // timeouts end to end while holding one of the 48 slots for all of them.
-    // The questions do not depend on each other, so they are now four entries
+    // timeouts end to end while holding one of the slots for all of them.
+    // The questions do not depend on each other, so they are separate entries
     // in the same pool and the sweep finds its own level.
+    let ports = probe_ports();
     let probes: Vec<(String, u16)> = ips_to_scan
         .iter()
-        .flat_map(|ip| PROBE_PORTS.iter().map(move |&port| (ip.clone(), port)))
+        .flat_map(|ip| ports.iter().map(move |&port| (ip.clone(), port)))
         .collect();
 
     println!("   🔀 [VISA-RUST] {} address(es) × {} port(s) = {} probes, {} in flight",
-             ips_to_scan.len(), PROBE_PORTS.len(), probes.len(), MAX_IN_FLIGHT);
+             ips_to_scan.len(), ports.len(), probes.len(), s.sweep_in_flight);
 
     let answered = pooled(probes, |(ip, port)| (ip.clone(), *port, port_open(ip, *port)));
 
@@ -431,7 +424,7 @@ pub fn hunt_for_devices() -> Vec<String> {
     // gateway that reads slowly should not delay the one next to it.
     let gateway_ips: Vec<String> = ips_to_scan
         .iter()
-        .filter(|ip| open_ports.get(*ip).is_some_and(|ports| ports.contains(&80)))
+        .filter(|ip| open_ports.get(*ip).is_some_and(|ports| ports.contains(&s.gateway_http_port)))
         .cloned()
         .collect();
     let scrapes: std::collections::HashMap<String, Option<Vec<String>>> = gateway_ips
@@ -453,30 +446,34 @@ pub fn hunt_for_devices() -> Vec<String> {
 
         // Unchanged from the serial version, and deliberately so — the ORDER
         // these are pushed in is a decision the caller's dedup depends on.
-        if ports.contains(&5555) {
-            let visa_res = format!("TCPIP::{}::5555::SOCKET", ip);
+        let socket_open: Vec<u16> = s.socket_ports.iter().copied().filter(|p| ports.contains(p)).collect();
+        for port in &socket_open {
+            let visa_res = format!("TCPIP::{}::{}::SOCKET", ip, port);
             println!("     ➕ Added socket resource: {}", visa_res);
             resources.push(visa_res);
         }
 
-        // VXI-11 when the host has a portmapper (111); a RAW SCPI SOCKET when
-        // it only has 5025. `TCPIP::ip::INSTR` IS VXI-11 — it rides port 111 —
-        // so offering it to a 5025-only instrument (a 33220A, say) probed the
-        // one door that host does not have, got no identity back every scan,
-        // and left an Agilent that answers ping out of the VISA list.
-        if ports.contains(&111) {
+        // VXI-11 when the host has a portmapper; a RAW SCPI SOCKET when it
+        // only has a fallback port (5025). `TCPIP::ip::INSTR` IS VXI-11 — it
+        // rides the portmapper — so offering it to a 5025-only instrument (a
+        // 33220A, say) probed the one door that host does not have, got no
+        // identity back every scan, and left an Agilent that answers ping out
+        // of the VISA list.
+        if ports.contains(&s.portmapper_port) {
             let visa_res = format!("TCPIP::{}::INSTR", ip);
             println!("     ➕ Added dedicated resource: {}", visa_res);
             resources.push(visa_res);
-        } else if ports.contains(&5025) {
-            let visa_res = format!("TCPIP::{}::5025::SOCKET", ip);
-            println!("     ➕ Added socket resource: {}", visa_res);
-            resources.push(visa_res);
+        } else {
+            for port in s.socket_fallback_ports.iter().filter(|p| ports.contains(p)) {
+                let visa_res = format!("TCPIP::{}::{}::SOCKET", ip, port);
+                println!("     ➕ Added socket resource: {}", visa_res);
+                resources.push(visa_res);
+            }
         }
 
         // A host that speaks a raw SCPI socket is an instrument, not a
         // gateway, whatever its web page says.
-        if ports.contains(&5555) {
+        if !socket_open.is_empty() {
             continue;
         }
         if let Some(Some(behind)) = scrapes.get(ip) {
@@ -522,32 +519,20 @@ pub fn hunt_for_devices() -> Vec<String> {
         }
     }
 
-    const DEFAULT_BENCH_CANDIDATES: &[&str] = &[
-        "TCPIP::44.44.44.222::gpib7,1::INSTR",
-        "TCPIP::44.44.44.222::gpib7,2::INSTR",
-        "TCPIP::44.44.44.222::gpib7,3::INSTR",
-        "TCPIP::44.44.44.222::gpib7,4::INSTR",
-        "TCPIP::44.44.44.222::gpib7,5::INSTR",
-        "TCPIP::44.44.44.222::gpib7,6::INSTR",
-        "TCPIP::44.44.44.222::gpib7,10::INSTR",
-        "TCPIP::44.44.44.222::gpib7,11::INSTR",
-        "TCPIP::44.44.44.222::gpib7,12::INSTR",
-        "TCPIP::44.44.44.222::gpib7,13::INSTR",
-        "TCPIP::44.44.44.222::gpib7,16::INSTR",
-        "TCPIP::44.44.44.155::INSTR",
-        "TCPIP::44.44.44.33::INSTR",
-        "TCPIP::44.44.44.160::INSTR",
-        "TCPIP::44.44.44.171::INSTR",
-        "USB0::0x1AB1::0x04CE::INSTR",
-    ];
-    for &cand in DEFAULT_BENCH_CANDIDATES {
-        if !resources.contains(&cand.to_string()) {
-            println!("     ➕ Added embedded bench candidate: {}", cand);
-            resources.push(cand.to_string());
+    // CONFIGURED CANDIDATES (`candidates`), not an embedded list. This used to
+    // be sixteen literal resources — one bench's gateway addresses and
+    // instruments compiled into the binary — so every other bench probed
+    // somebody else's IPs on every scan. What the sweep, mDNS and the bus
+    // remember find the bench; a resource none of them can reach is named in
+    // config.ini.
+    for cand in &s.candidates {
+        if !resources.contains(cand) {
+            println!("     ➕ Added configured candidate: {}", cand);
+            resources.push(cand.clone());
         }
     }
 
-    // Every remembered or embedded `gpibN,M` candidate is a hint, not a fact:
+    // Every remembered or configured `gpibN,M` candidate is a hint, not a fact:
     // it survives only if its host is a gateway NOW. What the sweep already
     // scraped is reused; any other host is asked once.
     let mut listings: std::collections::HashMap<String, Option<Vec<String>>> = scrapes

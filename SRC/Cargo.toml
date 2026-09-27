@@ -27,6 +27,8 @@ mdns-sd = "0.20.0"
 regex = "1.12.4"
 serde = { version = "1.0.228", features = ["derive"] }
 serde_json = "1.0.150"
+# usbtmc.rs: the kernel driver's CLEAR / CLEAR_*_HALT ioctls.
+libc = "0.2"
 rumqttc = "0.24"
 # Termios. The ASRL path used to be a bare File open, so baud, parity, stop
 # bits, flow control and DTR were whatever the port was last left at — a serial
