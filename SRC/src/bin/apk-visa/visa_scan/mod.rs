@@ -15,6 +15,12 @@
 //!
 //! `root` below is the INSTRUMENT LIBRARY (the declared sheets), not a
 //! repository root: this process reads nothing else from disk.
+//!
+//! One job per file: `spawn` (the presence tracker and the task), `agent` (the
+//! task body), `boot/` (client, shared handles and daemons, retained
+//! adoption), `pass/` (one stage of a pass per file) and `wait` (between
+//! passes). This file only declares them and re-exports what `main.rs` and
+//! the heartbeat use.
 
 mod agent;
 mod boot;
