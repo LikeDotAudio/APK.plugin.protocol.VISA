@@ -51,7 +51,7 @@ fn main() {
 }
 
 /// The instrument library: `APK_INSTRUMENTS_DIR`, else the checkout this was
-/// compiled out of (`PODS/POD:THICK/INSTRUMENTS`), else the image's copy.
+/// compiled out of (`PODS/POD.THICK/INSTRUMENTS`), else the image's copy.
 fn library() -> PathBuf {
     if let Some(dir) = std::env::var_os("APK_INSTRUMENTS_DIR").filter(|d| !d.is_empty()) {
         return PathBuf::from(dir);

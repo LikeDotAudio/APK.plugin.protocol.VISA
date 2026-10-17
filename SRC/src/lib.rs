@@ -27,7 +27,7 @@ pub mod usb_enumerator;
 pub mod serial_hunter;
 pub mod serial_publish;
 pub mod usbtmc;
-// Moved to lib:BENCH (PLAN-3316.01 step 6.6) so the orchestrator's panel
+// Moved to LIB.BENCH (PLAN-3316.01 step 6.6) so the orchestrator's panel
 // builder can read the document without linking this driver. Same path here.
 pub use apkaudio_bench::device_doc;
 #[cfg(feature = "python")] pub mod resource_manager;

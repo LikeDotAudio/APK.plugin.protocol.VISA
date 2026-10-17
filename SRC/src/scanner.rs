@@ -489,7 +489,7 @@ pub fn hunt_for_devices() -> Vec<String> {
 
     let bench_paths = [
         "Core/Database/bench.json",
-        "PODS/POD:THICK/BareMetal/Core/Database/bench.json",
+        "PODS/POD.THICK/NODE.BareMetal/Core/Database/bench.json",
         "../Core/Database/bench.json",
         "../../Core/Database/bench.json",
         "../../../Core/Database/bench.json",

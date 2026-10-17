@@ -1,7 +1,7 @@
-# PLUGIN:VISA — the VISA instrument agent (`apk-visa`), one container.
-#     COMPOSE_PROFILES=instruments docker compose -f 'PODS/POD:THICK/plugin/PLUGIN:VISA/Docker/docker-compose.yml' up -d --build
+# PLUGIN.VISA — the VISA instrument agent (`apk-visa`), one container.
+#     COMPOSE_PROFILES=instruments docker compose -f 'PODS/POD.THICK/PLUGINS/PLUGIN.VISA/Docker/docker-compose.yml' up -d --build
 # Normally started with the other plugins, by node role (see discovery):
-#     COMPOSE_PROFILES=instruments,control docker compose -f 'PODS/POD:THICK/discovery/Docker/docker-compose.yml' up -d
+#     COMPOSE_PROFILES=instruments,control docker compose -f 'PODS/POD.THICK/DISCOVERY.Engine/Docker/docker-compose.yml' up -d
 #
 # WAS THE ORCHESTRATOR'S VISA STACK (PLAN-3316.01 step 6.6): the subnet scan and
 # `*IDN?` attribution, the one-instrument-per-tick heartbeat, the Write daemon
@@ -25,7 +25,7 @@ name: apk-audio
 services:
   visa:
     extends:
-      file: "../../../discovery/Docker/plugin-base.yml"
+      file: "../../../DISCOVERY.Engine/Docker/plugin-base.yml"
       service: plugin-host
     container_name: Plugin-VISA
     command: ["apk-visa"]

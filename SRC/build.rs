@@ -19,7 +19,7 @@
 use std::path::PathBuf;
 
 const SUFFIXES: [&str; 10] = [
-    "PODS/POD:THICK/INSTRUMENTS/_komand/knownDevices.json",
+    "PODS/POD.THICK/INSTRUMENTS/_komand/knownDevices.json",
     "INSTRUMENTS/_komand/knownDevices.json",
     "APK:PODS/POD:APK_THICK/APK:INSTRUMENTS/_komand/knownDevices.json",
     "APK:INSTRUMENTS/_komand/knownDevices.json",

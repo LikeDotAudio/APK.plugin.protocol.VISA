@@ -58,7 +58,7 @@ pub(crate) fn send_state(
 /// `block_in_place` on a multi-thread runtime (the orchestrator's), a plain
 /// call anywhere else: a current-thread runtime cannot hand its tasks away and
 /// `block_in_place` panics there, and a plain thread has no worker to protect.
-/// Same rule as `off_the_worker` in PLUGIN:MIDI (PLAN-3317.01).
+/// Same rule as `off_the_worker` in PLUGIN.MIDI (PLAN-3317.01).
 pub(super) fn off_the_worker<T>(call: impl FnOnce() -> T) -> T {
     match tokio::runtime::Handle::try_current() {
         Ok(handle) if handle.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread => {
