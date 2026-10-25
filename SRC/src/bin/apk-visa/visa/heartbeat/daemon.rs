@@ -174,11 +174,20 @@ pub(crate) fn spawn_visa_heartbeat(
                 })
                 .await
                 .unwrap_or(crate::visa_scan::DeclaredPresence::Absent);
-                let fields: Vec<(&str, serde_json::Value)> =
+                let mut fields: Vec<(&str, serde_json::Value)> =
                     crate::visa_scan::declared_fields(presence, device_doc::now_secs())
                         .into_iter()
                         .map(|(k, v)| (k, if v.is_empty() { serde_json::Value::Null } else { json!(v) }))
                         .collect();
+                // The gateway vouching for it is this instrument's
+                // re-verification: keep its presence, and its link.
+                if presence.is_present() {
+                    if let Some(link) = device_doc::get(&prefix)
+                        .and_then(|doc| claim_presence(&resource, &doc))
+                    {
+                        fields.push(("presence_topic", json!(link)));
+                    }
+                }
                 publish_patch(&client, &prefix, &fields);
                 continue;
             }

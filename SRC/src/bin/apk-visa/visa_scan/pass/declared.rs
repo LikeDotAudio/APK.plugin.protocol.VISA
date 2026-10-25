@@ -71,7 +71,15 @@ pub(super) async fn publish_declared(
             ("raw_idn", ""),
         ].map(|(k, v)| (k, v.to_string())).to_vec();
         pairs.extend(declared_fields(presence, now));
-        let doc = apkaudio_bench::device_doc::from_pairs(pairs);
+        let mut doc = apkaudio_bench::device_doc::from_pairs(pairs);
+        // Present by its gateway's word, so present on the tracker too, and
+        // linked — a declared row with neither was a device the join could
+        // never register. See `claim_presence`.
+        if presence.is_present() {
+            if let Some(link) = crate::visa::claim_presence(&d.resource, &doc) {
+                doc.insert("presence_topic".to_string(), serde_json::Value::String(link));
+            }
+        }
         crate::visa::send_state(mqtt_client, topic_prefix.clone(), true,
             apkaudio_bench::device_doc::put(&topic_prefix, doc).into_bytes());
         crate::visa::send_state(mqtt_client, format!("{topic_prefix}/Write"), true, Vec::<u8>::new());

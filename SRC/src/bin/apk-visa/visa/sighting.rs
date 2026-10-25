@@ -92,5 +92,13 @@ mod tests {
                         ("serial", "0"), ("device_type", "DMM")]);
         assert_eq!(claim_presence("ASRL/dev/ttyUSB0::INSTR", &dmm).as_deref(),
                    Some("APK.audio/Discovery/visa/visa:ASRL-dev-ttyUSB0::INSTR"));
+
+        // A declared listen-only instrument (the 3235) has no serial at all:
+        // it is filed, and linked, by its declared resource.
+        let r3235 = doc(&[("manufacturer", "HP / Agilent / Keysight"), ("model", "3235"),
+                          ("device_type", "Router"), ("status", "declared")]);
+        let resource = "TCPIP::44.44.44.222::gpib7,10::INSTR";
+        assert_eq!(claim_presence(resource, &r3235),
+                   visa_sighting(resource, &r3235, true).topic().ok());
     }
 }
