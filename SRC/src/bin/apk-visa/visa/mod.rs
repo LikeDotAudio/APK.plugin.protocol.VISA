@@ -30,5 +30,5 @@ pub(crate) use heartbeat::spawn_visa_heartbeat;
 pub(crate) use narration::{scan_log, set_scan_state};
 pub(crate) use probe::probe_idn_by_host;
 pub(crate) use publish::{send_state, wipe_device, wipe_legacy_leaves};
-pub(crate) use sighting::visa_sighting;
+pub(crate) use sighting::claim_presence;
 pub(crate) use write_daemon::spawn_visa_write_daemon;

@@ -79,13 +79,9 @@ impl Pass {
                 // is deliberately NOT identity — it is scan order, so
                 // it moves when an instrument is unplugged and the
                 // registry would rename every device after it.
-                {
-                    let sighting = crate::visa::visa_sighting(&dev, &merged, is_online);
-                    if is_online {
-                        apk_plugin_runner::presence::seen(&sighting, None);
-                        if let Ok(presence) = sighting.topic() {
-                            merged.insert("presence_topic".to_string(), serde_json::Value::String(presence));
-                        }
+                if is_online {
+                    if let Some(presence) = crate::visa::claim_presence(&dev, &merged) {
+                        merged.insert("presence_topic".to_string(), serde_json::Value::String(presence));
                     }
                 }
                 crate::visa::send_state(mqtt_client, topic_prefix.clone(), true,

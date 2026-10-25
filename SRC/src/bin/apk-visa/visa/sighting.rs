@@ -1,7 +1,8 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
-//! The device document as a presence sighting — shared by the scan and the
-//! heartbeat, so both report the same device id.
+//! The device document as a presence sighting — shared by the scan, the serial
+//! pass and the heartbeat, so all three report the same device id, and the
+//! one place a presence claim and its link are made together.
 
 /// The instrument as a presence sighting, built from its device document.
 ///
@@ -43,4 +44,53 @@ pub(crate) fn visa_sighting(
         sighting = sighting.serial(&serial);
     }
     sighting
+}
+
+/// Claim presence for an instrument that just answered as itself, and return
+/// the link — the Discovery topic — its document must carry.
+///
+/// THE CLAIM AND THE LINK ARE ONE ACT. The tracker files the device under
+/// `sighting.device_id()`, and the join (`discovered.py`, `discovered.rs`)
+/// finds that presence only through the document's `presence_topic`. The scan
+/// used to do both, but the heartbeat and the serial pass claimed presence
+/// WITHOUT writing the link — so the four serial 34401As (serial "0", so
+/// filed by resource: `visa:ASRL-dev-ttyUSB0::INSTR`…) had presence that no
+/// document named, and a document adopted from an earlier run kept whatever
+/// link it was born with. Every caller that claims presence takes the link
+/// from here, so the two cannot name different ids.
+pub(crate) fn claim_presence(
+    resource: &str,
+    doc: &serde_json::Map<String, serde_json::Value>,
+) -> Option<String> {
+    let sighting = visa_sighting(resource, doc, true);
+    apk_plugin_runner::presence::seen(&sighting, None);
+    sighting.topic().ok()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn doc(pairs: &[(&str, &str)]) -> serde_json::Map<String, serde_json::Value> {
+        apkaudio_bench::device_doc::from_pairs(pairs.iter().map(|(k, v)| (*k, v.to_string())))
+    }
+
+    /// The link a document carries is the id presence is filed under — for a
+    /// real serial and for the serial-less fallback alike.
+    #[test]
+    fn the_link_names_the_presence_the_claim_files() {
+        let lcr = doc(&[("manufacturer", "HEWLETT-PACKARD"), ("model", "4263A"),
+                        ("serial", "3145J01840"), ("device_type", "LCR")]);
+        let resource = "TCPIP::44.44.44.222::gpib7,11::INSTR";
+        let filed = visa_sighting(resource, &lcr, true).topic().unwrap();
+        assert_eq!(claim_presence(resource, &lcr).as_deref(), Some(filed.as_str()));
+        assert_eq!(filed, "APK.audio/Discovery/visa/visa:3145J01840", "a real serial is the identity");
+
+        // The four serial 34401As report serial "0": filed by resource, and
+        // the document now says so instead of carrying no link at all.
+        let dmm = doc(&[("manufacturer", "HEWLETT-PACKARD"), ("model", "34401A"),
+                        ("serial", "0"), ("device_type", "DMM")]);
+        assert_eq!(claim_presence("ASRL/dev/ttyUSB0::INSTR", &dmm).as_deref(),
+                   Some("APK.audio/Discovery/visa/visa:ASRL-dev-ttyUSB0::INSTR"));
+    }
 }

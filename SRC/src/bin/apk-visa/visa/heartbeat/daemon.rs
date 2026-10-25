@@ -8,7 +8,7 @@ use super::verdict::{heartbeat_verdict, HeartbeatVerdict};
 use crate::visa::narration::scan_log;
 use crate::visa::probe::run_visa_probe;
 use crate::visa::publish::publish_patch;
-use crate::visa::sighting::visa_sighting;
+use crate::visa::sighting::claim_presence;
 
 /// Seconds between heartbeat probes. `APKAUDIO_VISA_HEARTBEAT_SECS=0` disables it.
 ///
@@ -208,10 +208,13 @@ pub(crate) fn spawn_visa_heartbeat(
                         fields.push(("last_online", json!(apkaudio_contracts::presence::ONLINE_NOW)));
                         fields.push(("online_since", json!(now)));
                     }
-                    publish_patch(&client, &prefix, &fields);
-                    if let Some(doc) = &doc {
-                        apk_plugin_runner::presence::seen(&visa_sighting(&resource, doc, true), None);
+                    // The claim and its link in one patch: a document from
+                    // the serial pass, or adopted from an earlier run, gets
+                    // the link to the presence this re-verification keeps.
+                    if let Some(link) = doc.as_ref().and_then(|doc| claim_presence(&resource, doc)) {
+                        fields.push(("presence_topic", json!(link)));
                     }
+                    publish_patch(&client, &prefix, &fields);
                     if unreachable.remove(&prefix) {
                         scan_log(&client, "ok", format!("{resource} is answering again, as itself"));
                     }

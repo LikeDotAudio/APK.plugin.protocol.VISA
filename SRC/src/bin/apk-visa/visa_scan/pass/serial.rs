@@ -24,6 +24,11 @@ pub(super) async fn publish_serial(
             let mut doc = apkaudio_bench::device_doc::from_pairs(row.fields.iter().map(|(k, v)| (*k, v.clone())));
             if apkaudio_bench::device_doc::text(&doc, "connected") == "1" {
                 doc.insert(apkaudio_bench::device_doc::VERIFIED_AT.to_string(), serde_json::Value::from(now));
+                // A port that answered is present, and says where — the same
+                // claim-and-link the network scan makes (see `claim_presence`).
+                if let Some(presence) = crate::visa::claim_presence(&row.resource, &doc) {
+                    doc.insert("presence_topic".to_string(), serde_json::Value::String(presence));
+                }
             }
             crate::visa::send_state(mqtt_client, row.topic_prefix.clone(), true,
                 apkaudio_bench::device_doc::put(&row.topic_prefix, doc).into_bytes());
