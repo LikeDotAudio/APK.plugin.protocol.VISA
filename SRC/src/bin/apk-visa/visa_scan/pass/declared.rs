@@ -71,6 +71,14 @@ pub(super) async fn publish_declared(
             ("raw_idn", ""),
         ].map(|(k, v)| (k, v.to_string())).to_vec();
         pairs.extend(declared_fields(presence, now));
+        // It answers nothing, so it has no serial: the operator's asset tag,
+        // declared by its resource, is what it is filed under.
+        if let Some(tag) = apkaudio_visa::asset_tags::asset_tag(
+            apkaudio_visa::asset_tags::declared(), &d.model, "",
+            &apkaudio_visa::asset_tags::Locators::of_resource(&d.resource))
+        {
+            pairs.push(("asset_tag", tag));
+        }
         let mut doc = apkaudio_bench::device_doc::from_pairs(pairs);
         // Present by its gateway's word, so present on the tracker too, and
         // linked — a declared row with neither was a device the join could

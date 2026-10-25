@@ -40,7 +40,12 @@ pub(crate) fn visa_sighting(
                 resource: resource.to_string(),
             }),
         });
-    if let Some(serial) = apkaudio_bench::device_doc::usable_serial(&field("serial")) {
+    // The instrument's own serial, else the operator's declared asset tag
+    // (`apkaudio_visa::asset_tags`), else none — and the contract files it by
+    // resource, which for a serial port is the port.
+    if let Some(serial) = apkaudio_bench::device_doc::usable_serial(&field("serial"))
+        .or_else(|| apkaudio_bench::device_doc::usable_serial(&field("asset_tag")))
+    {
         sighting = sighting.serial(&serial);
     }
     sighting
@@ -100,5 +105,26 @@ mod tests {
         let resource = "TCPIP::44.44.44.222::gpib7,10::INSTR";
         assert_eq!(claim_presence(resource, &r3235),
                    visa_sighting(resource, &r3235, true).topic().ok());
+    }
+
+    /// Declared: filed under the tag. Undeclared: the port, as before. A real
+    /// serial outranks a tag that somehow reached the document.
+    #[test]
+    fn a_declared_asset_tag_is_the_serial_an_instrument_lacks() {
+        let port = "ASRL/dev/ttyUSB0::INSTR";
+        let undeclared = doc(&[("model", "34401A"), ("serial", "0")]);
+        assert_eq!(visa_sighting(port, &undeclared, true).topic().unwrap(),
+                   "APK.audio/Discovery/visa/visa:ASRL-dev-ttyUSB0::INSTR");
+        let declared = doc(&[("model", "34401A"), ("serial", "0"), ("asset_tag", "BENCH-DMM-1")]);
+        assert_eq!(visa_sighting(port, &declared, true).topic().unwrap(),
+                   "APK.audio/Discovery/visa/visa:BENCH-DMM-1");
+        assert_eq!(claim_presence(port, &declared).as_deref(),
+                   Some("APK.audio/Discovery/visa/visa:BENCH-DMM-1"), "the link follows");
+        let real = doc(&[("model", "33210A"), ("serial", "MY48000299"), ("asset_tag", "X-1")]);
+        assert_eq!(visa_sighting(port, &real, true).device_id(), "visa:MY48000299");
+        // The declared 3235.
+        let matrix = doc(&[("model", "3235"), ("asset_tag", "BENCH-MATRIX-1")]);
+        assert_eq!(visa_sighting("TCPIP::44.44.44.222::gpib7,10::INSTR", &matrix, true).device_id(),
+                   "visa:BENCH-MATRIX-1");
     }
 }

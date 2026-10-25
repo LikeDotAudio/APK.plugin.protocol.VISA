@@ -122,6 +122,11 @@ pub struct Settings {
     pub failures_before_clear: u32,
     /// What clears the instrument's status and error queue.
     pub clear_command: String,
+
+    // ── identity ────────────────────────────────────────────────────────
+    /// `locator=TAG; …` — the asset tags of instruments with no serial of
+    /// their own. Read through `asset_tags::declared` (APK_ASSET_TAGS wins).
+    pub asset_tags: String,
 }
 
 impl Settings {
@@ -184,6 +189,7 @@ impl Settings {
             error_query_timeout: r.ms("error_query_timeout_ms")?,
             failures_before_clear: r.number("failures_before_clear")?,
             clear_command: r.text("clear_command")?,
+            asset_tags: r.text("asset_tags")?,
         })
     }
 

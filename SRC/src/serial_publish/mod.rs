@@ -53,15 +53,26 @@ pub fn rows_for(
     findings: Vec<SerialFinding>,
     now: u64,
 ) -> Vec<SerialRow> {
+    rows_for_with(findings, now, crate::asset_tags::declared())
+}
+
+/// [`rows_for`] with the asset-tag declarations passed in, testable without
+/// the environment.
+pub fn rows_for_with(
+    findings: Vec<SerialFinding>,
+    now: u64,
+    tags: &crate::asset_tags::AssetTags,
+) -> Vec<SerialRow> {
     findings
         .into_iter()
-        .map(|finding| row_for(finding, now))
+        .map(|finding| row_for(finding, now, tags))
         .collect()
 }
 
 fn row_for(
     finding: SerialFinding,
     now: u64,
+    tags: &crate::asset_tags::AssetTags,
 ) -> SerialRow {
     let identified = finding.status == Status::Identified;
 
@@ -135,6 +146,17 @@ fn row_for(
         fields.push(("serial", idn.serial.clone()));
         fields.push(("firmware", idn.firmware.clone()));
         fields.push(("raw_idn", idn.raw.clone()));
+        // No serial of its own ("0"): the operator's declared asset tag, by
+        // adapter serial, port path, tty or resource — see `asset_tags`.
+        let at = crate::asset_tags::Locators {
+            usb_serial: finding.usb.as_ref().map(|u| u.serial.clone()).unwrap_or_default(),
+            port_path: finding.usb.as_ref().map(|u| u.port_path.clone()).unwrap_or_default(),
+            tty: finding.path.clone(),
+            resource: finding.resource.clone(),
+        };
+        if let Some(tag) = crate::asset_tags::asset_tag(tags, &idn.model, &idn.serial, &at) {
+            fields.push(("asset_tag", tag));
+        }
     }
 
     let (level, message) = if identified {

@@ -75,6 +75,9 @@ services:
       APK_SERIAL_SETTINGS: ${APK_SERIAL_SETTINGS:-*=9600 7E2}
       # Bare tty names the hunter must never write to (comma-separated).
       APK_SERIAL_DENYLIST: ${APK_SERIAL_DENYLIST:-}
+      # Asset tags for instruments with no serial of their own (the 34401As,
+      # the 3235): `locator=TAG; …`. Empty = config.ini's `asset_tags` stands.
+      APK_ASSET_TAGS: ${APK_ASSET_TAGS:-}
       # Skip the first sweep and come up on what the bus already holds.
       APK_VISA_NO_SCAN: ${APK_VISA_NO_SCAN:-}
       APKAUDIO_VISA_SCAN_INTERVAL_SECS: ${APKAUDIO_VISA_SCAN_INTERVAL_SECS:-30}

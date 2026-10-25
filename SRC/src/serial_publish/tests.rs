@@ -16,6 +16,7 @@ fn finding(status: Status, idn: Option<Idn>) -> SerialFinding {
             serial: "BGA5b2A8J14".into(),
             product: "USB-Serial Controller".into(),
             manufacturer: "Prolific Technology Inc.".into(),
+            port_path: "1-6.2".into(),
         }),
         line: LineState::default(),
         settings: None,
@@ -105,4 +106,28 @@ fn a_row_is_one_document_and_a_mute_port_claims_no_presence() {
     assert!(doc.contains_key("port"));
     assert!(!doc.contains_key("last_online"));
     assert!(!doc.contains_key("online_since"));
+}
+
+#[test]
+fn a_serial_less_meter_carries_its_declared_asset_tag() {
+    use crate::asset_tags::AssetTags;
+    let idn = Idn {
+        manufacturer: "HEWLETT-PACKARD".into(),
+        model: "34401A".into(),
+        serial: "0".into(),
+        firmware: "11-5-2".into(),
+        raw: "HEWLETT-PACKARD,34401A,0,11-5-2".into(),
+    };
+    let tag = |spec: &str| {
+        let rows = rows_for_with(vec![finding(Status::Identified, Some(idn.clone()))], 0, &AssetTags::parse(spec));
+        field(&rows[0], "asset_tag").map(str::to_string)
+    };
+    assert_eq!(tag("BGA5b2A8J14=DMM-1").as_deref(), Some("DMM-1"), "by adapter serial");
+    assert_eq!(tag("1-6.2=DMM-1").as_deref(), Some("DMM-1"), "by USB port path");
+    assert_eq!(tag("ttyUSB0=DMM-1").as_deref(), Some("DMM-1"), "by tty");
+    assert_eq!(tag("ASRL/dev/ttyUSB0::INSTR=DMM-1").as_deref(), Some("DMM-1"), "by resource");
+    assert_eq!(tag(""), None, "undeclared keeps the port fallback");
+    assert_eq!(tag("ttyUSB1=DMM-1"), None, "another port's declaration");
+    let rows = rows_for_with(vec![finding(Status::Identified, Some(idn))], 0, &AssetTags::parse("ttyUSB0=DMM-1"));
+    assert_eq!(field(&rows[0], "serial"), Some("0"), "the instrument's own serial is kept as it said");
 }

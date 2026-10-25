@@ -42,6 +42,17 @@ impl Pass {
             };
             if parsed.get("error").is_none() {
                 let (mut merged, model, device_type) = identify(&dev, &parsed);
+                // A serial-less instrument on the LAN or behind a gateway (the
+                // fourth 34401A, on gpib7,5): its declared asset tag, by resource.
+                {
+                    let own = merged.get("serial").and_then(|v| v.as_str()).unwrap_or("").to_string();
+                    if let Some(tag) = apkaudio_visa::asset_tags::asset_tag(
+                        apkaudio_visa::asset_tags::declared(), &model, &own,
+                        &apkaudio_visa::asset_tags::Locators::of_resource(&dev))
+                    {
+                        merged.insert("asset_tag".to_string(), serde_json::Value::String(tag));
+                    }
+                }
 
                 // Suppress a second transport for an instrument already
                 // published. First sighting wins, and list_resources()

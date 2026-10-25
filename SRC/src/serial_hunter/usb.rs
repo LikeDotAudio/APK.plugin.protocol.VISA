@@ -15,6 +15,10 @@ pub struct UsbIdentity {
     pub serial: String,
     pub product: String,
     pub manufacturer: String,
+    /// The USB port path — the sysfs device name, `1-6.2` — which names the
+    /// SOCKET the adapter is in. A locator for `asset_tags`, never an identity.
+    #[serde(default)]
+    pub port_path: String,
 }
 
 impl UsbIdentity {
@@ -70,6 +74,10 @@ pub(super) fn usb_identity_for(name: &str) -> Option<UsbIdentity> {
                 serial: read("serial"),
                 product: read("product"),
                 manufacturer: read("manufacturer"),
+                port_path: directory
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_default(),
             });
         }
         if !directory.pop() {
