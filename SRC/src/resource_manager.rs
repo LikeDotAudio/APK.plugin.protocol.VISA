@@ -78,24 +78,15 @@ impl ResourceManager {
     pub fn publish_devices_mqtt(&self, py: Python<'_>, broker_ip: &str, port: u16, devices: Vec<PyObject>, base_topic: &str) -> PyResult<()> {
         let publisher = crate::mqtt::logic_mqtt_publisher::MqttPublisher::new(broker_ip, port);
         let mut publish_count = 0;
-        let mut counts: std::collections::HashMap<(String, String), usize> = std::collections::HashMap::new();
 
-        // SORTED BY IDENTITY BEFORE ANYTHING IS COUNTED, because `Dev<n>` is
-        // allocated by a counter and a counter over an ARBITRARY ORDER gives a
-        // different answer every sweep. The order this loop used to run in was
-        // whatever the Python scan handed back, so the same bench rescanned
-        // could move every instrument's topic — `DMM/34401A/Dev0` becoming
-        // `Dev3` with nothing about the bench having changed, and every Write
-        // and Read topic under it moving with it.
-        //
-        // IT DOES NOT MAKE THE INDEX GLOBAL, AND IT IS NOT TRYING TO. Two
-        // sweeps that find DIFFERENT sets of devices still both start at zero,
-        // which is how the meter behind the GPIB gateway and the meter on the
-        // local card both arrived as `Dev0`; `merge_roster` is the allocator
-        // that repairs that, and this daemon has no shared state to do it with.
-        // What sorting fixes is the half that needs no shared state: one bench,
-        // scanned twice, now lands on the same numbers both times.
-        // PLAN-787.01, PLAN-519.01.
+        // NO COUNTER. `Dev<n>` used to be a per-(type, model) counter over the
+        // order this loop ran in, so a rescan that found a different set — or
+        // the same set in another order — moved instruments between topics and
+        // a Write for one ran on the other. The id is now
+        // `apkaudio_bench::dev_id`: the GPIB/serial address, or a USB/LAN
+        // instrument's serial — the same rule `apk-visa`'s scan passes use, so
+        // both name one instrument alike (LOOSE-visa-visa-scan-pass). Sorted
+        // only so the log reads in a stable order.
         let mut ordered: Vec<(String, String, String, PyObject)> = Vec::new();
         for info in devices {
             let (cat_str, model_str, identity) = {
@@ -123,8 +114,9 @@ impl ResourceManager {
                     let cat_str = cat.extract::<String>().unwrap_or_else(|_| "Unknown".to_string());
                     let model_str = model.extract::<String>().unwrap_or_else(|_| "Unknown".to_string());
                     
-                    let key = (cat_str.clone(), model_str.clone());
-                    let count = counts.entry(key).or_insert(0);
+                    let field = |key: &str| dict.get_item(key).ok().flatten()
+                        .and_then(|v| v.extract::<String>().ok()).unwrap_or_default();
+                    let dev = apkaudio_bench::dev_id::dev_id(&field("resource"), &field("serial"));
                     
                     // Convert PyDict to JSON string manually
                     let mut map = serde_json::Map::new();
@@ -163,7 +155,7 @@ impl ResourceManager {
                     
                     // ONE retained document at the device node — see crate::device_doc.
                     let topic_prefix = crate::mqtt::logic_mqtt_publisher::MqttPublisher::device_topic(
-                        base_topic, &cat_str, &model_str, *count);
+                        base_topic, &cat_str, &model_str, &dev);
                     println!("   📡 Publishing device document to: {}", topic_prefix);
                     publisher.publish_raw(&topic_prefix, &crate::device_doc::put(&topic_prefix, map.clone()));
 
@@ -178,7 +170,6 @@ impl ResourceManager {
                     publisher.publish_raw(&format!("{}/Read", topic_prefix), "");
                     publish_count += 2;
                     
-                    *count += 1;
                     publish_count += 1;
                 }
             }
@@ -218,36 +209,32 @@ mod tests {
         assert_eq!(sweep_identity(" MY48000299 ", "TCPIP0::10.0.0.171::INSTR"), "MY48000299");
     }
 
-    /// THE DEFECT, as an ordering: `Dev<n>` came off a counter walked in
-    /// whatever order the Python scan returned, so the same bench rescanned
-    /// could move every topic. Sorting on (category, model, identity) is what
-    /// makes two sweeps of one bench agree; asserted here on the key rather
-    /// than through pyo3, because the sort is the whole of the decision.
+    /// THE DEFECT: `Dev<n>` came off a counter walked in whatever order the
+    /// Python scan returned, so the same bench rescanned could move every
+    /// topic. The id is now the instrument's own (`apkaudio_bench::dev_id`):
+    /// two meters both answering serial `0` stay apart by address, and the id
+    /// of each is the same whatever order they arrive in.
     #[test]
-    fn two_sweeps_of_one_bench_sort_to_the_same_order() {
-        let bench = |rows: Vec<(&str, &str, &str, &str)>| {
-            let mut keyed: Vec<(String, String, String)> = rows
-                .into_iter()
-                .map(|(cat, model, serial, res)| {
-                    (cat.to_string(), model.to_string(), sweep_identity(serial, res))
-                })
-                .collect();
-            keyed.sort();
-            keyed
+    fn the_device_id_is_the_instruments_not_the_order() {
+        let ids = |rows: &[(&str, &str)]| -> Vec<String> {
+            let mut v: Vec<String> =
+                rows.iter().map(|(serial, res)| apkaudio_bench::dev_id::dev_id(res, serial)).collect();
+            v.sort();
+            v
         };
-        let first = bench(vec![
-            ("DMM", "34401A", "0", "GPIB0::22::INSTR"),
-            ("DMM", "34401A", "0", "TCPIP0::10.0.0.4::INSTR"),
-            ("FGEN", "33210A", "MY48000299", "TCPIP0::10.0.0.160::INSTR"),
-        ]);
-        let shuffled = bench(vec![
-            ("FGEN", "33210A", "MY48000299", "TCPIP0::10.0.0.160::INSTR"),
-            ("DMM", "34401A", "0", "TCPIP0::10.0.0.4::INSTR"),
-            ("DMM", "34401A", "0", "GPIB0::22::INSTR"),
-        ]);
-        assert_eq!(first, shuffled, "the sweep order still depends on how the scan enumerated");
-        // And the order is the one a person would predict: the GPIB address
-        // sorts before the TCPIP one, so `Dev0` is the same meter every sweep.
-        assert_eq!(first[0].2, "GPIB0::22::INSTR");
+        let bench = [
+            ("0", "GPIB0::22::INSTR"),
+            ("0", "TCPIP0::10.0.0.4::INSTR"),
+            ("MY48000299", "TCPIP0::10.0.0.160::INSTR"),
+        ];
+        let mut shuffled = bench;
+        shuffled.reverse();
+        assert_eq!(ids(&bench), ids(&shuffled));
+        assert_eq!(apkaudio_bench::dev_id::dev_id("GPIB0::22::INSTR", "0"), "Dev022");
+        assert_eq!(apkaudio_bench::dev_id::dev_id("TCPIP0::10.0.0.160::INSTR", "MY48000299"), "DevMY48000299");
+        let all = ids(&bench);
+        let mut unique = all.clone();
+        unique.dedup();
+        assert_eq!(all, unique, "two instruments shared one Dev id");
     }
 }

@@ -17,7 +17,7 @@ use serde_json::json;
 use crate::pyvisa_wrapper::{execute_status_and_errors, render_error_queue};
 
 #[pyfunction]
-#[pyo3(signature = (resource_name, broker_ip, port, base_topic, category="Unknown", model="Unknown", count=0))]
+#[pyo3(signature = (resource_name, broker_ip, port, base_topic, category="Unknown", model="Unknown", serial=""))]
 // Inline comment: Logic for error_check
 pub fn error_check(
     py: Python<'_>,
@@ -27,7 +27,7 @@ pub fn error_check(
     base_topic: &str,
     category: &str,
     model: &str,
-    count: usize
+    serial: &str
 ) -> PyResult<String> {
     let (status, errors) = execute_status_and_errors(py, resource_name)?;
     
@@ -38,7 +38,10 @@ pub fn error_check(
     
     // Folded into the device's document, which only a process that published
     // that document can amend; otherwise the answer is returned, not published.
-    let node = MqttPublisher::device_topic(base_topic, category, model, count);
+    // The node is named for the instrument (`dev_id`: its address, or a LAN
+    // instrument's serial), the same way the scan named it.
+    let dev = apkaudio_bench::dev_id::dev_id(resource_name, serial);
+    let node = MqttPublisher::device_topic(base_topic, category, model, &dev);
     if let Some(doc) = crate::device_doc::patch(&node, &[
         ("status_bit", json!(status_str)),
         ("error", json!(error_str)),

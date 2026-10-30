@@ -59,8 +59,9 @@ cargo run -p apkaudio-visa --example serial_probe            # one serial hunt b
   (`SRC/Cargo.toml`, `SRC/src/bin/apk-visa/main.rs`).
 - **Every tunable is in `config.ini`, no default in code** (`SRC/src/settings.rs`).
 - **Identity is a serial, never a port.** An instrument with no serial is named by the operator's declared asset
-  tag rather than by the port it happens to be on (`SRC/src/asset_tags.rs`). The device *topic* is still keyed by
-  type, model and a scan count (`visa_scan/pass/*.rs`), so the identity lives in `Discovery/visa/{id}`.
+  tag rather than by the port it happens to be on (`SRC/src/asset_tags.rs`). The device *topic*
+  `Device/{Type}/{Model}/Dev<id>` takes `<id>` from `apkaudio_bench::dev_id` — the GPIB/serial address (a cable,
+  the operator's wiring) or a USB/LAN serial — never scan order (`visa_scan/pass/*.rs`, `resource_manager.rs`).
 - **Serial settings are declared or negotiated, never guessed.** A blind baud ladder made the HP 34401A meters
   beep; `APK_SERIAL_SETTINGS` pins them (`SRC/src/serial_hunter/`, `Docker/docker-compose.yml`).
 - **Unreachable is dead, trust decays.** Presence is claimed only for an instrument that just answered as itself,

@@ -70,9 +70,9 @@ impl Pass {
                     }
                 }
 
-                let count = apkaudio_bench::dev_id::dev_id(&dev, &serial);
+                let dev_id = apkaudio_bench::dev_id::dev_id(&dev, &serial);
 
-                let topic_prefix = format!("APK.audio/System/Protocols/visa/Device/{}/{}/{}", device_type.replace(" ", "_"), model.replace(" ", "_"), count);
+                let topic_prefix = format!("APK.audio/System/Protocols/visa/Device/{}/{}/{}", device_type.replace(" ", "_"), model.replace(" ", "_"), dev_id);
                 self.scan_topic_to_resource.insert(topic_prefix.clone(), dev.clone());
 
                 let is_online = stamp_presence(&mut merged);
@@ -86,10 +86,10 @@ impl Pass {
                 // `serial_is_usable` above already applies, and for the
                 // same reason: this bench has four HP 34401A DMMs that
                 // all report serial "0", so trusting the field blindly
-                // would merge four instruments into one row. `Dev{n}`
-                // is deliberately NOT identity — it is scan order, so
-                // it moves when an instrument is unplugged and the
-                // registry would rename every device after it.
+                // would merge four instruments into one row. The topic's
+                // `Dev<id>` is `apkaudio_bench::dev_id` — the address, or a
+                // LAN/USB serial — never scan order, so unplugging one
+                // instrument renames no other.
                 if is_online {
                     if let Some(presence) = crate::visa::claim_presence(&dev, &merged) {
                         merged.insert("presence_topic".to_string(), serde_json::Value::String(presence));

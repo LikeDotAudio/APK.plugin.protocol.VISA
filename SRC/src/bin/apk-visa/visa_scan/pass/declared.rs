@@ -43,10 +43,10 @@ pub(super) async fn publish_declared(
         gateway_listings.extend(fresh);
     }
     for d in declared {
-        let count = apkaudio_bench::dev_id::dev_id(&d.resource, "");
+        let dev_id = apkaudio_bench::dev_id::dev_id(&d.resource, "");
         let topic_prefix = format!(
             "APK.audio/System/Protocols/visa/Device/{}/{}/{}",
-            d.dtype.replace(' ', "_"), d.model.replace(' ', "_"), count);
+            d.dtype.replace(' ', "_"), d.model.replace(' ', "_"), dev_id);
         scan_topic_to_resource.insert(topic_prefix.clone(), d.resource.clone());
         if d.listen_only {
             listen_only.lock().unwrap().insert(d.resource.clone());

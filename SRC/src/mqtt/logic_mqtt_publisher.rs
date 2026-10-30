@@ -29,20 +29,20 @@ impl MqttPublisher {
         Self { client }
     }
     
-    pub fn publish_device(&self, base_topic: &str, category: &str, model: &str, count: usize, payload_json: &str) {
-        // Safe topic string mapping
-        let safe_cat = category.replace(" ", "_");
-        let safe_model = model.replace(" ", "_");
-        let topic = format!("{}/{}/{}/Dev{}", base_topic.trim_end_matches('/'), safe_cat, safe_model, count);
-        
+    /// `dev` is `apkaudio_bench::dev_id::dev_id(resource, serial)` — the
+    /// instrument's own address or serial, never the order it was heard in.
+    pub fn publish_device(&self, base_topic: &str, category: &str, model: &str, dev: &str, payload_json: &str) {
+        let topic = Self::device_topic(base_topic, category, model, dev);
         let _ = self.client.publish(topic, QoS::AtLeastOnce, true, payload_json.as_bytes());
     }
-    
-    /// The device node for `(category, model, count)`. Its payload is the
-    /// device's ONE document — see `crate::device_doc`. There is no per-field
-    /// publish any more, on purpose.
-    pub fn device_topic(base_topic: &str, category: &str, model: &str, count: usize) -> String {
-        format!("{}/{}/{}/Dev{}", base_topic.trim_end_matches('/'), category.replace(' ', "_"), model.replace(' ', "_"), count)
+
+    /// The device node `<base>/<category>/<model>/<dev>`, where `dev` is the
+    /// `Dev<id>` from `apkaudio_bench::dev_id` — named for where the instrument
+    /// is, so a rescan in another order cannot swap two of them. Its payload is
+    /// the device's ONE document — see `crate::device_doc`. There is no
+    /// per-field publish any more, on purpose.
+    pub fn device_topic(base_topic: &str, category: &str, model: &str, dev: &str) -> String {
+        format!("{}/{}/{}/{}", base_topic.trim_end_matches('/'), category.replace(' ', "_"), model.replace(' ', "_"), dev)
     }
     
     pub fn publish_raw(&self, topic: &str, payload: &str) {
