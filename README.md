@@ -11,7 +11,7 @@ VISA — instrument discovery and SCPI, in Rust: a native VXI-11 client, raw SCP
 | **Needs** | `PODS/POD.THICK/INSTRUMENTS/_komand/knownDevices.json` at BUILD time (`build.rs` walks up for it and fails the build naming every directory it searched); at RUN time the declared sheets under `APK_INSTRUMENTS_DIR` (the image stages the `*.gui` / `*.komand` files at `/opt/apk/Instruments`), and the host `/dev` (bound read-only at `/host-dev`) + the tty and USB cgroup rules in the compose file for serial and USBTMC. Nothing else: the probe and the write are native |
 | **Transports** | `TCPIP::<host>::<device>::INSTR` and `TCPIP::<host>::INSTR` (VXI-11, `SRC/src/vxi11.rs`: portmapper GETPORT, create_link / device_write / device_read / device_clear / destroy_link, replies matched by xid, the link destroyed on every path out and on SIGTERM), `TCPIP::<host>::<port>::SOCKET` (raw SCPI, newline terminated), `ASRL…::INSTR` (the serial hunter, at declared or negotiated settings — never a guess; `APK_SERIAL_SETTINGS`, compose default `*=9600 7E2`, pins every port and skips the ladder), `USB<n>::0x<vid>::0x<pid>[::<serial>]::INSTR` (USBTMC through the kernel's `usbtmc` driver, `/dev/usbtmcN` matched to the resource through sysfs — `SRC/src/usbtmc.rs`). A local `GPIB…` board returns a clear error: the image carries no linux-gpib; a GPIB instrument behind a LAN gateway is `TCPIP::<gateway>::gpibN,M::INSTR` |
 | **Config** | `SRC/config.ini` `[visa]` holds EVERY tunable — timeouts, portmapper / fallback / SOCKET / gateway ports, BULK keywords, sweep subnets and concurrency, mDNS types, extra `candidates`. No defaults in code (`SRC/src/settings.rs`); `APK_PLUGIN_CONFIG` overrides any subset |
-| **Bus** | `APK.audio/System/Protocols/visa/Device/{Type}/{Model}/{n}` (one retained document per instrument, `/Write` → `/Read` + `/Reply`; a mute port is `Serial_Port`, an unrecognised `*IDN?` is `Device/Unknown/Unknown/{n}`), `…/Scan/State` (retained; each live one is the orchestrator's cue to redraw the Discovered tab), `…/Scan/Log`, `…/Device/Rescan`, `…/Device/Clear`, `…/Device/Refresh` (one ASRL resource), `Discovery/visa/{id}` presence, and the runner's `config` / `incoming/{state,api,telemetry,selftest*}` |
+| **Bus** | `APK.audio/System/Protocols/visa/Device/{Type}/{Model}/Dev<id>` (`<id>` from `apkaudio_bench::dev_id`; one retained document per instrument, `/Write` → `/Read` + `/Reply`; a mute port is `Serial_Port`, an unrecognised `*IDN?` is `Device/Unknown/Unknown/Dev<id>`), `…/Scan/State` (retained; each live one is the orchestrator's cue to redraw the Discovered tab), `…/Scan/Log`, `…/Device/Rescan`, `…/Device/Clear`, `…/Device/Refresh` (one ASRL resource), `Discovery/visa/{id}` presence, and the runner's `config` / `incoming/{state,api,telemetry,selftest*}` |
 
 | **Asset tags** | `asset_tags` in `config.ini` or `APK_ASSET_TAGS`: `locator=TAG; …`. An instrument with no serial of its own (the HP 34401A meters answer serial `0`; the HP 3235 answers nothing) is filed under the tag the operator declares, matched by USB adapter serial, then USB port path, then tty name, then resource (`SRC/src/asset_tags.rs`). The tag rides as `asset_tag` beside the instrument's own `serial` |
 | **GUI** | `SRC/gui/manifest.json` declares the two families this crate emits itself — `Serial_Port` (tab `13_Serial`) and `Unknown_Instrument` (tab `14_Unknown`) — with their panels in `SRC/gui/` |
@@ -72,6 +72,10 @@ cargo run -p apkaudio-visa --example serial_probe            # one serial hunt b
   a mute port as `Serial_Port` (`SRC/src/known_devices.rs`, `SRC/src/serial_publish/mod.rs`).
 - **Writing SCPI touches real hardware.** The Write topics execute on instruments, which is why every broker on
   this bench is loopback unless it is authenticated.
+
+## Wiki
+
+The depth — principles, architecture, delivery, smoke results — is in the wiki: [Documentation/README.md](Documentation/README.md).
 
 ## Plans
 
