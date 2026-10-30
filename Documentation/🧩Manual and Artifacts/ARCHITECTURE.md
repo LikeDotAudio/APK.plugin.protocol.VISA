@@ -39,7 +39,7 @@ visa/heartbeat:    pacing → probe → verdict → sighting (presence)
 | `src/vxi11.rs`, `src/instrument.rs` | ONC-RPC VXI-11 client, raw SOCKET, link lifecycle |
 | `src/usbtmc.rs`, `src/usb_enumerator.rs` | `/dev/usbtmcN` matched to `USB…::INSTR` via sysfs |
 | `src/serial_hunter/` | serial port discovery, pinned settings, ladder, `*IDN?` over serial, cache |
-| `src/known_devices.rs` + `build.rs` | the `knownDevices.json` knowledge base, baked in at build |
+| `src/known_devices.rs` | the `knownDevices.json` knowledge base, baked in at build from the `apkaudio-known-devices` crate (INSTRUMENTS/_komand) |
 | `src/asset_tags.rs` | operator asset tags by USB serial / port path / tty / resource |
 | `src/settings.rs`, `config.ini` | every tunable |
 | `src/self_test.rs` | the runner's self test |

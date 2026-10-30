@@ -16,7 +16,7 @@ What `apk-visa` keeps, each with the code that keeps it. Ecosystem rules are the
 | **A failed Write asks the instrument why.** The error queue is drained onto `/Reply`; `*CLS` after `failures_before_clear` in a row. | `diagnose_failure` (`src/bin/apk-visa/visa/write_daemon/diagnose.rs:44`) |
 | **Unknown is said, not guessed.** An unrecognised `*IDN?` is `Unknown_Instrument`; a mute port `Serial_Port`. | `src/known_devices.rs`, `src/serial_publish/mod.rs`, `visa_scan/pass/unknown.rs` |
 | **Silence is checked.** The agent selects on the scan task and SIGTERM, so a scan task that returns or panics ends the agent (runner exit 70/101); the scan ticks `apk_plugin_runner::tick()` at every pass stage and every 15 s between passes, arming the 120 s stall exit. | `run_visa_agent` (`main.rs`), `visa_scan/pass/mod.rs`, `visa_scan/wait.rs` |
-| **The build names what it cannot find.** `knownDevices.json` is located by walking up; missing → build error listing every directory searched. | `build.rs` |
+| **The catalogue is a dependency, not a walk.** `knownDevices.json` arrives through the `apkaudio-known-devices` crate in its own repository (INSTRUMENTS), named by git rev; nothing searches the tree above this crate, so the repository builds alone. | `SRC/Cargo.toml`, `src/known_devices.rs` |
 
 ## Where the code breaks a rule
 

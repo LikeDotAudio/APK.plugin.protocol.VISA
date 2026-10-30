@@ -15,15 +15,14 @@ struct DeviceInfo {
 /// The on-disk copy wins when found, so devices can be added without
 /// recompiling.
 ///
-/// The source file is `APK:BareMetal/Instruments:VISA/_komand/knownDevices.json`, and
+/// The source file is `PODS/POD.THICK/INSTRUMENTS/_komand/knownDevices.json`, and
 /// it is the ONE copy: a second one beside this crate is one edit away from a
 /// discovery table and a command table disagreeing about what an instrument is.
 ///
-/// Staged into `OUT_DIR` by `build.rs` rather than reached with a literal chain
-/// of `..`. The distance from this crate to that file is a fact about the
-/// surrounding layout, not about this crate, and it differs between a checkout
-/// and the container image — so it is discovered at build time. See `build.rs`.
-const EMBEDDED_KB: &str = include_str!(concat!(env!("OUT_DIR"), "/knownDevices.json"));
+/// It arrives through the `apkaudio-known-devices` crate (`_komand/Cargo.toml`
+/// in the INSTRUMENTS repository), named by git rev, so this plugin builds from
+/// its own repository; inside the monorepo a [patch] points it at the local file.
+const EMBEDDED_KB: &str = apkaudio_known_devices::KNOWN_DEVICES_JSON;
 
 fn load_kb() -> HashMap<String, DeviceInfo> {
     // An on-disk copy overrides the compiled-in one, so a device can be added
@@ -31,17 +30,12 @@ fn load_kb() -> HashMap<String, DeviceInfo> {
     // relative path: this runs from the crate directory, the repository root and
     // `/app` in the container, and no one chain of `..` is right in all three.
     //
-    // Every layout is tried at every ancestor — a checkout keeps the file in its
-    // own stack, `APK:PODS/POD:APK/APK:data:INSTRUMENTS/SRC/` since 2026-09-17,
-    // the image stages it at the top of the build context, and the older
-    // BareMetal spelling is kept. Missing everywhere is not an error here:
-    // EMBEDDED_KB is the fallback, and it is always present.
-    const ON_DISK: [&str; 5] = [
-        "APK:PODS/POD:APK_THICK/APK:INSTRUMENTS/_komand/knownDevices.json",
-        "APK:INSTRUMENTS/_komand/knownDevices.json",
-        "Instruments:VISA/_komand/knownDevices.json",
-        "APK:PODS/POD:APK/APK:data:INSTRUMENTS/SRC/_komand/knownDevices.json",
-        "APK:PODS/APK:BareMetal/SRC/Instruments:VISA/_komand/knownDevices.json",
+    // Every layout is tried at every ancestor: the checkout's own spelling from
+    // the repository root and from PODS/POD.THICK. Missing everywhere is not an
+    // error here: EMBEDDED_KB is the fallback, and it is always present.
+    const ON_DISK: [&str; 2] = [
+        "PODS/POD.THICK/INSTRUMENTS/_komand/knownDevices.json",
+        "INSTRUMENTS/_komand/knownDevices.json",
     ];
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(mut dir) = std::env::current_dir() {
