@@ -21,6 +21,6 @@ PYO3_PYTHON=python3 cargo test -p apkaudio-visa --features python --lib   # also
 
 ## Not automated
 
-- No CI workflow in this repo; the `python` feature is built by nothing but oaRustCore.
+- No CI workflow in this repo; the `python` feature is built by nothing but oaRustCore, which the NODE.BareMetal image builds and installs.
 - Real instruments (GPIB gateway, 34401A meters, USBTMC scopes) are exercised only on the bench.
 - Image rebuild, submodule push and root bump (`.apk.scripts/deploy_all.py`) are run by hand.
