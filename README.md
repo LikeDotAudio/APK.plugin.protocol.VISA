@@ -49,8 +49,9 @@ cargo run -p apkaudio-visa --example serial_probe            # one serial hunt b
   a row on one instrument, `clear_command` (`*CLS`) is sent (`visa/write_daemon/diagnose.rs`).
 - Every instrument is re-verified by the heartbeat; one that stops answering as itself loses its presence claim
   (`visa/heartbeat`, `visa/sighting.rs`).
-- The scan loop runs as a spawned task; the agent itself blocks on SIGTERM, so a scan task that dies is not an
-  exit the runner sees, and the loop does not call `apk_plugin_runner::tick()`.
+- The scan loop runs as a spawned task the agent watches beside SIGTERM: a scan task that returns or panics ends
+  the agent, and the runner exits so the container restarts. The loop calls `apk_plugin_runner::tick()` at every
+  pass stage and every 15 s between passes, so a pass wedged past `APK_PLUGIN_STALL_SECS` (120 s) is an exit too.
 
 ## Philosophy
 

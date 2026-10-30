@@ -62,6 +62,9 @@ pub(super) async fn run_pass(
     root: &Path,
     clean_slate: bool,
 ) {
+    // Every stage boundary is a tick: the runner's stall window (120 s) is
+    // held against the slowest single stage, not against the whole pass.
+    apk_plugin_runner::tick();
     let known_resources = known::known_resources(&shared.topic_to_resource);
     clean_slate::demote_before_sweep(mqtt_client, &shared.topic_to_resource, clean_slate);
 
@@ -74,13 +77,18 @@ pub(super) async fn run_pass(
 
     let mut pass = Pass::default();
     let (warm, gateway_listings) = warm::warm_start(mqtt_client, &mut pass, &known_resources).await;
+    apk_plugin_runner::tick();
     let (serial, mut gateway_listings) =
         sweep::sweep(mqtt_client, &mut pass, &warm, gateway_listings).await;
+    apk_plugin_runner::tick();
     serial::publish_serial(mqtt_client, &mut pass.scan_topic_to_resource, &serial).await;
+    apk_plugin_runner::tick();
     declared::publish_declared(mqtt_client, root, &mut gateway_listings,
                                &mut pass.scan_topic_to_resource, &shared.listen_only).await;
+    apk_plugin_runner::tick();
     unknown::publish_unknown(mqtt_client, pass.silent, &mut pass.scan_topic_to_resource,
                              &shared.topic_to_resource, &gateway_listings);
     settle::settle(mqtt_client, pass.scan_topic_to_resource, &shared.topic_to_resource,
                    &shared.scanning_flag);
+    apk_plugin_runner::tick();
 }

@@ -15,9 +15,10 @@
 apk-visa (SRC/src/bin/apk-visa/main.rs)
   apk_plugin_runner::serve(token "visa", config.ini, self_test_json)
     run_visa_agent: settings() (fail fast) → tokio runtime
-      visa_scan::spawn(library, broker, no_scan)
+      select { scan task, stop_on_sigterm }  (scan task ends → agent returns/panics → runner exits)
+      visa_scan::spawn(library, broker, no_scan) → JoinHandle
         boot/   client (MQTT), services (heartbeat, write daemon, triggers), adopt (retained tree)
-        agent   loop: pass::run_pass → wait (interval or Rescan)
+        agent   loop: pass::run_pass (tick per stage) → wait (interval or Rescan, tick every 15 s)
       stop_on_sigterm: request_stop → wait in_flight → exit
 pass::run_pass (visa_scan/pass/mod.rs:59)
   known      where instruments were last time (retained topics)

@@ -20,6 +20,12 @@
 //! native now (`apkaudio_visa::vxi11`, `apkaudio_visa::instrument`), and every
 //! number they run on is `config.ini`'s (`apkaudio_visa::settings`).
 //!
+//! THE SCAN TASK TICKS THE RUNNER (`apk_plugin_runner::tick`) at every stage
+//! of a pass and every few seconds between passes, which arms the runner's
+//! stall detection (`APK_PLUGIN_STALL_SECS`, 120 s): a pass wedged on one
+//! probe is an exit and a restart, not a process that sits there "alive".
+//! A pass measured 55–69 s over 3 003 passes (2026-10-30), so 120 s is margin.
+//!
 //! SIGTERM (a `docker stop`) CLOSES LINKS BEFORE IT EXITS. It used to be what
 //! the agent sent a Python probe so the script's `finally` destroyed its link;
 //! now it is sent to the agent, and the same promise is kept here — see
@@ -83,8 +89,22 @@ fn run_visa_agent(mqtt_host: &str, mqtt_port: u16) {
     // agent at boot, naming the key, rather than mid-scan.
     let _ = apkaudio_visa::settings::settings();
     runtime.block_on(async move {
-        visa_scan::spawn(library, mqtt_host.to_string(), mqtt_port, no_scan());
-        stop_on_sigterm().await;
+        // THE SCAN TASK IS WATCHED, not just started. It used to be spawned and
+        // forgotten while this blocked on SIGTERM, so a scan task that returned
+        // or panicked left the process up, the runner's agent thread alive and
+        // `state` reading online for an agent that scanned nothing. Now its end
+        // is this function's end: a return is the runner's "agent returned"
+        // (exit 70), a panic is re-raised into the runner's "agent panicked"
+        // (exit 101), and the container restarts.
+        let scan = visa_scan::spawn(library, mqtt_host.to_string(), mqtt_port, no_scan());
+        tokio::select! {
+            ended = scan => match ended {
+                Ok(()) => eprintln!("🛑 [VISA] the scan task ended — the agent is done"),
+                Err(why) if why.is_panic() => std::panic::resume_unwind(why.into_panic()),
+                Err(why) => eprintln!("🛑 [VISA] the scan task was cancelled: {why}"),
+            },
+            () = stop_on_sigterm() => {}
+        }
     });
 }
 

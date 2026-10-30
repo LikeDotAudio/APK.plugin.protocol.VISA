@@ -15,11 +15,10 @@ What `apk-visa` keeps, each with the code that keeps it. Ecosystem rules are the
 | **Leave the hardware as you found it.** Links destroyed on every path out; SIGTERM waits up to `shutdown_grace_ms` for in-flight exchanges. | `stop_on_sigterm` (`src/bin/apk-visa/main.rs:99`), `vxi11::request_stop`/`in_flight` |
 | **A failed Write asks the instrument why.** The error queue is drained onto `/Reply`; `*CLS` after `failures_before_clear` in a row. | `diagnose_failure` (`src/bin/apk-visa/visa/write_daemon/diagnose.rs:44`) |
 | **Unknown is said, not guessed.** An unrecognised `*IDN?` is `Unknown_Instrument`; a mute port `Serial_Port`. | `src/known_devices.rs`, `src/serial_publish/mod.rs`, `visa_scan/pass/unknown.rs` |
+| **Silence is checked.** The agent selects on the scan task and SIGTERM, so a scan task that returns or panics ends the agent (runner exit 70/101); the scan ticks `apk_plugin_runner::tick()` at every pass stage and every 15 s between passes, arming the 120 s stall exit. | `run_visa_agent` (`main.rs`), `visa_scan/pass/mod.rs`, `visa_scan/wait.rs` |
 | **The build names what it cannot find.** `knownDevices.json` is located by walking up; missing → build error listing every directory searched. | `build.rs` |
 
 ## Where the code breaks a rule
 
-- **Silence is not checked.** The scan runs as a spawned task and the agent blocks on SIGTERM; a scan task that
-  dies is not an exit the runner sees, and nothing calls `apk_plugin_runner::tick()` (`main.rs` `run_visa_agent`).
 - **Write topics execute SCPI on real hardware** with no per-topic authorisation in this crate; safety rests on
   the broker being loopback or authenticated.
