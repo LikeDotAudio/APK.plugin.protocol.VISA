@@ -39,7 +39,9 @@ pub(super) fn publish_reply_with(client: &rumqttc::Client, topic_prefix: &str, r
         Ok(Answer::Done) => { envelope["done"] = true.into(); }
         Err(why) => { envelope["error"] = why.into(); }
     }
-    let _ = client.publish(format!("{topic_prefix}/Reply"), rumqttc::QoS::AtLeastOnce, false,
+    // The leaf is the contract's, the one KOMAND's `visa_reply_wildcard()` hears.
+    let leaf = apkaudio_contracts::topics::DEVICE_REPLY_LEAF;
+    let _ = client.publish(format!("{topic_prefix}/{leaf}"), rumqttc::QoS::AtLeastOnce, false,
                            envelope.to_string().into_bytes());
 }
 
