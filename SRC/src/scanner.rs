@@ -345,6 +345,22 @@ fn scrape_gateway(ip: &str) -> Option<Vec<String>> {
 }
 
 // Inline comment: Logic for hunt_for_devices
+/// Where the bench roster may be, tried in order from the process's cwd; the
+/// first that parses wins. The roster is the ONE tracked
+/// `NODE.BareMetal/SRC/Core/Database/bench.json` (LOOSE-bench-json-two-copies)
+/// -- `Core/Database/bench.json` under the node's `SRC/` (or `/app` in the
+/// image). The monorepo-root entry named `NODE.BareMetal/Core/...` with no
+/// `SRC/` until LOOSE-visa-bench-path, so a run from the root never added a
+/// single roster candidate.
+pub(crate) const BENCH_ROSTER_CANDIDATES: [&str; 6] = [
+    "Core/Database/bench.json",
+    "PODS/POD.THICK/NODE.BareMetal/SRC/Core/Database/bench.json",
+    "../Core/Database/bench.json",
+    "../../Core/Database/bench.json",
+    "../../../Core/Database/bench.json",
+    "/usr/local/share/apkaudio/bench.json",
+];
+
 pub fn hunt_for_devices() -> Vec<String> {
     let mut resources: Vec<String> = Vec::new();
 
@@ -487,15 +503,7 @@ pub fn hunt_for_devices() -> Vec<String> {
         }
     }
 
-    let bench_paths = [
-        "Core/Database/bench.json",
-        "PODS/POD.THICK/NODE.BareMetal/Core/Database/bench.json",
-        "../Core/Database/bench.json",
-        "../../Core/Database/bench.json",
-        "../../../Core/Database/bench.json",
-        "/usr/local/share/apkaudio/bench.json",
-    ];
-    for path in bench_paths.iter() {
+    for path in BENCH_ROSTER_CANDIDATES.iter() {
         if let Ok(content) = fs::read_to_string(path) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
                 if let Some(devs) = v.get("devices").and_then(|d| d.as_array()) {
@@ -650,5 +658,28 @@ mod gateway_tests {
         assert_eq!(gpib_behind_gateway("TCPIP::44.44.44.222::gpib7"), None);
         assert_eq!(gpib_behind_gateway("TCPIP::44.44.44.33::INSTR"), None);
         assert_eq!(gpib_behind_gateway("GPIB0::10::INSTR"), None);
+    }
+}
+
+#[cfg(test)]
+mod bench_roster_tests {
+    use super::BENCH_ROSTER_CANDIDATES;
+    use std::path::PathBuf;
+
+    /// From the monorepo root the root-relative candidate names a file that
+    /// exists. LOOSE-visa-bench-path: it lacked `SRC/` and never did.
+    /// Skipped (passes) in a standalone checkout of this plugin.
+    #[test]
+    fn the_monorepo_root_candidate_exists() {
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../../../..");
+        if !root.join("PODS/POD.THICK/NODE.BareMetal/SRC/Core").is_dir() {
+            return;
+        }
+        let rooted: Vec<_> = BENCH_ROSTER_CANDIDATES.iter()
+            .filter(|p| p.starts_with("PODS/")).collect();
+        assert!(!rooted.is_empty());
+        for p in rooted {
+            assert!(root.join(p).is_file(), "{p} is not a file under the monorepo root");
+        }
     }
 }
