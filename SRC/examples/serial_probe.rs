@@ -17,13 +17,40 @@
 //!
 //!     cargo run -p apkaudio-visa --example serial_probe -- APK.audio/Scratch/serial
 //!
+//! The broker is the runner's: `MQTT_HOST` / `MQTT_PORT` (loopback defaults),
+//! or `--mqtt host:port` to point at another one:
+//!
+//!     cargo run -p apkaudio-visa --example serial_probe -- --mqtt 10.0.0.5:1883 APK.audio/Scratch/serial
+//!
 //! Use a SCRATCH root. Publishing to the live
 //! `APK.audio/System/Protocols/visa` tree from here is publishing half a scan:
 //! the per-scan cleanup that clears departed devices does not run, so rows land
 //! that nothing will ever retract.
 
+/// `--mqtt host[:port]` from the command line, else the runner's
+/// `MQTT_HOST` / `MQTT_PORT` — never a literal broker (audit RP-08).
+fn broker(args: &mut Vec<String>) -> (String, u16) {
+    let (mut host, mut port) = apk_plugin_runner::broker_address();
+    if let Some(i) = args.iter().position(|a| a == "--mqtt") {
+        args.remove(i);
+        if i < args.len() {
+            let value = args.remove(i);
+            match value.rsplit_once(':') {
+                Some((h, p)) if p.parse::<u16>().is_ok() => {
+                    host = h.to_string();
+                    port = p.parse().unwrap_or(port);
+                }
+                _ => host = value,
+            }
+        }
+    }
+    (host, port)
+}
+
 fn main() {
-    let publish_root = std::env::args().nth(1);
+    let mut args: Vec<String> = std::env::args().skip(1).collect();
+    let (mqtt_host, mqtt_port) = broker(&mut args);
+    let publish_root = args.into_iter().next();
     let findings = apkaudio_visa::serial_hunter::hunt();
 
     if findings.is_empty() {
@@ -62,7 +89,7 @@ fn main() {
         .unwrap_or(0);
     let rows = apkaudio_visa::serial_publish::rows_for(findings, now);
 
-    let mut options = rumqttc::MqttOptions::new("apkaudio-serial-probe", "127.0.0.1", 1883);
+    let mut options = rumqttc::MqttOptions::new("apkaudio-serial-probe", mqtt_host, mqtt_port);
     options.set_keep_alive(std::time::Duration::from_secs(10));
     if let Some((user, pass)) = apkaudio_contracts::broker_auth::credentials() {
         options.set_credentials(user, pass);
