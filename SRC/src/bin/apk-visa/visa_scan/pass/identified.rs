@@ -77,7 +77,7 @@ pub(super) fn stamp_presence(merged: &mut Doc) -> bool {
 }
 
 /// THE CONSUMER'S CONTRACT (audit 2026-10-30 #4). The orchestrator's panel
-/// builder (`NODE.BareMetal … ORCHESTRATOR:hunter:VISA/src/instruments/
+/// builder (`NODE.BareMetal … ORCHESTRATOR.hunter.VISA/src/instruments/
 /// collected.rs` `devices_from_collected`) takes a VISA device as: a retained
 /// document under `System/Protocols/visa/Device/{type}/{model}/{dev}`, whose
 /// `{type}` segment picks the console template, whose `connected` reads "1"
