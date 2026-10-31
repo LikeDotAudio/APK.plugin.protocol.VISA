@@ -10,7 +10,7 @@ name = "apkaudio_visa"
 [dependencies]
 # The bus credentials policy (which environment variables carry them), shared
 # with every other agent so that one broker password does not need 21 spellings.
-apkaudio-contracts = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v0.7" }
+apkaudio-contracts = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v0.9" }
 # The device document, declared sheets and trigger rule, shared with the
 # orchestrator's panel builder (PLAN-3316.01 step 6.6).
 apkaudio-bench = { git = "https://github.com/LikeDotAudio/APK.lib.BENCH", tag = "bench-v0.2.0" }
@@ -21,7 +21,7 @@ apkaudio-known-devices = { git = "https://github.com/LikeDotAudio/APK.plugin.ins
 # The agent binary runs on a tokio runtime.
 tokio = { version = "1.35", features = ["full"] }
 # The runner every plugin container is built on: config, will, self test, api.
-apk-plugin-runner = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v0.7" }
+apk-plugin-runner = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v0.9" }
 mdns-sd = "0.20.0"
 regex = "1.12.4"
 serde = { version = "1.0.228", features = ["derive"] }
