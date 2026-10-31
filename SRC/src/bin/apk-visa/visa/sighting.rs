@@ -34,11 +34,16 @@ pub(crate) fn visa_sighting(
         } else {
             apkaudio_contracts::device_record::DeviceRecordStatus::Unresponsive
         })
+        // The serial pass's port and USB serial ride the record, so the
+        // engine reads a serial instrument off Discovery/visa/+/record
+        // instead of this agent's private document (ROAD-3437 step 3).
         .extra(apkaudio_contracts::device_record::DeviceRecordExtra {
-            midi: None,
             visa: Some(apkaudio_contracts::device_record::DeviceRecordExtraVisa {
                 resource: resource.to_string(),
+                port: Some(field("port")).filter(|s| !s.is_empty()),
+                usb_serial: Some(field("usb_serial")).filter(|s| !s.is_empty()),
             }),
+            ..Default::default()
         });
     // The instrument's own serial, else the operator's declared asset tag
     // (`apkaudio_visa::asset_tags`), else none — and the contract files it by
@@ -105,6 +110,26 @@ mod tests {
         let resource = "TCPIP::44.44.44.222::gpib7,10::INSTR";
         assert_eq!(claim_presence(resource, &r3235),
                    visa_sighting(resource, &r3235, true).topic().ok());
+    }
+
+    /// A serial-port document's port and USB serial reach `extra.visa`; a
+    /// LAN document carries neither.
+    #[test]
+    fn a_serial_port_doc_carries_port_and_usb_serial_in_extra_visa() {
+        let dmm = doc(&[("manufacturer", "HEWLETT-PACKARD"), ("model", "34401A"),
+                        ("serial", "0"), ("firmware", "11-5-3"), ("device_type", "DMM"),
+                        ("raw_idn", "HEWLETT-PACKARD,34401A,0,11-5-3"),
+                        ("port", "/dev/ttyUSB0"), ("usb_serial", "EGCQb2A8J14")]);
+        let record = visa_sighting("ASRL/dev/ttyUSB0::INSTR", &dmm, true).record(1).unwrap();
+        let visa = record.extra.as_ref().and_then(|e| e.visa.as_ref()).expect("extra.visa");
+        assert_eq!(visa.resource, "ASRL/dev/ttyUSB0::INSTR");
+        assert_eq!(visa.port.as_deref(), Some("/dev/ttyUSB0"));
+        assert_eq!(visa.usb_serial.as_deref(), Some("EGCQb2A8J14"));
+
+        let lan = doc(&[("model", "33210A"), ("serial", "MY48000299")]);
+        let record = visa_sighting("TCPIP::44.44.44.152::INSTR", &lan, true).record(1).unwrap();
+        let visa = record.extra.as_ref().and_then(|e| e.visa.as_ref()).expect("extra.visa");
+        assert_eq!((visa.port.as_deref(), visa.usb_serial.as_deref()), (None, None));
     }
 
     /// Declared: filed under the tag. Undeclared: the port, as before. A real
