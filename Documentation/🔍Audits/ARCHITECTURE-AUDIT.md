@@ -25,15 +25,13 @@ It owns bench-instrument discovery and SCPI execution: VXI-11, raw SCPI sockets,
 | Boundary Integrity | 3 | Transport adapters clean (`vxi11.rs`, `usbtmc.rs`, `serial_hunter/`); one API — the PyO3 surface and its second MQTT layer are retired. |
 | Duplication Control | 3 | Every topic through `bus_topics.rs` on the contract; the serial-settings grammar and the serial rule are the shared ones. |
 | Testing & Contracts | 3 | ~97 tests incl. the consumer contract (topic shape + document keys the panel builder reads); plugin CI pinned to `@sdk-v0.5`. |
-| Change management | 2 | Pins by tag/rev; the standalone build waits on the next SDK tag (it uses contracts 0.2.0 APIs) and LIB.BENCH is pinned by rev, not tag. |
+| Change management | 3 | SDK `sdk-v0.6` and LIB.BENCH `bench-v0.2.0` by tag; the standalone build passes against them. |
 Score key: 3 meets the standard · 2 minor gaps · 1 significant gaps · 0 absent / violated.
 
 ## Findings
 1. **Good: standalone build and CI.** `SRC/Cargo.toml` takes the runner and contracts from the SDK tag, and LIB.BENCH and known-devices by git rev; `.github/workflows/ci.yml` calls the SDK's `plugin-ci.yml@sdk-v0.5`.
 2. **Good: identity is serial, not IP.** The sighting tests file a real serial as `Discovery/visa/visa:3145J01840`, and fall back to an operator asset tag or resource name (`src/bin/apk-visa/visa/sighting.rs`, `src/asset_tags.rs`).
 3. **Good: tunables in config.** Every timeout, port, subnet, roster path and the library directory is read from `SRC/config.ini` by `src/settings.rs`.
-4. **Needs owner: the next SDK tag.** `bus_topics.rs` (`visa_device`, `visa_write_wildcard`) and `serial_settings` are contracts 0.2.0 APIs not in `sdk-v0.5`, so the standalone build (plugin CI) fails until the SDK is re-tagged and the pin moved. The monorepo build (engine `[patch]`) is green.
-5. **Needs owner: LIB.BENCH tag.** `apkaudio-bench` is pinned by `rev = 9b71355…`; repin to `bench-v0.2.0` once the owner tags it (W03 handoff). The optional owned `DocStore` for the listener is moot: the second publisher (`src/mqtt/logic_mqtt_listen.rs`) was retired with the PyO3 surface.
 6. **Decided — kept by design: `gui/` panels are not registered with the runner (RP-15).** Owner decision 2026-10-31: the NODE.BareMetal orchestrator presents `Serial_Port` / `Unknown_Instrument` (its library merges every crate's `gui/manifest.json`; `instruments/present.rs` publishes them retained at `Gui/Panels/<device>`), so this crate registers no `panel!` and each device has one presenter. Recorded as the named RP-15 exception in the root `Documentation/🔍Audits/SDK-contracts-checklist.json` and in PRINCIPLES.
 
 Delivered findings are recorded in [🌍Publishing/DELIVERY.md](../%F0%9F%8C%8DPublishing/DELIVERY.md).

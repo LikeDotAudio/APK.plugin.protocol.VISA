@@ -5,7 +5,5 @@ What this repo should change to meet the standard, most valuable first. Source: 
 
 | # | Improvement | Category | Effort (S/M/L) | Evidence |
 |---|---|---|---|---|
-| 1 | Move the SDK pin to the next tag once it carries contracts 0.2.0 (`visa_device`, `serial_settings`), so the standalone CI is green again. **Needs owner** (publishing the SDK tag). | Change management | S | `SRC/Cargo.toml` |
-| 2 | Repin `apkaudio-bench` from rev to `bench-v0.2.0`. **Needs owner** (LIB.BENCH tag). | Change management | S | `SRC/Cargo.toml` |
 
 Delivered items: see [🌍Publishing/DELIVERY.md](../%F0%9F%8C%8DPublishing/DELIVERY.md).

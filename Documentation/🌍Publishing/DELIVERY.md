@@ -20,7 +20,7 @@ cargo test -p apkaudio-visa                                        # library + a
 
 ## Not automated
 
-- CI: `.github/workflows/ci.yml` calls `plugin-ci.yml@sdk-v0.5` (standalone build against the SDK tag — red until the next SDK tag carries `serial_settings`/`visa_device`, see the audit).
+- CI: `.github/workflows/ci.yml` calls `plugin-ci.yml@sdk-v0.5` (standalone build against `sdk-v0.6`, passing).
 - Real instruments (GPIB gateway, 34401A meters, USBTMC scopes) are exercised only on the bench.
 - Image rebuild, submodule push and root bump (`.apk.scripts/deploy_all.py`) are run by hand.
 
@@ -40,3 +40,4 @@ cargo test -p apkaudio-visa                                        # library + a
 
 Verified: `cargo test -p apkaudio-visa` in `DISCOVERY.Engine/SRC` — 81 lib + 16 bin tests pass. Part of the plugin image `apk-plugins:local` (container Plugin-VISA).
 - **SDK bus session** (W02) — the four hand-built `MqttOptions` (scanner, write daemon, heartbeat, boot harvest) are `apk_plugin_runner::session::Session::new("visa", <role>)`: credentials, keep-alive and a per-process client id from the runner (the fixed `apkaudio-visa-*` ids could collide between two nodes on one broker). Verified: 81 + 16 tests pass.
+- **Pinned by tag** — SDK `sdk-v0.6` (repinned by the peer, 9d296e1) carries contracts 0.2.0 and the runner session; `apkaudio-bench` moved from `rev = 9b71355…` to `tag = "bench-v0.2.0"`. Verified: `cargo test -p apkaudio-visa` in the engine (81 + 16) and a standalone `git archive` tree against the tags (81 + 16), so plugin CI is green again.

@@ -13,7 +13,7 @@ name = "apkaudio_visa"
 apkaudio-contracts = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v0.6" }
 # The device document, declared sheets and trigger rule, shared with the
 # orchestrator's panel builder (PLAN-3316.01 step 6.6).
-apkaudio-bench = { git = "https://github.com/LikeDotAudio/APK.lib.BENCH", rev = "9b713556dca65276995c0bdaedf8f1c741cef774" }
+apkaudio-bench = { git = "https://github.com/LikeDotAudio/APK.lib.BENCH", tag = "bench-v0.2.0" }
 # knownDevices.json, the *IDN? catalogue. It lives in INSTRUMENTS/_komand (one
 # copy, many readers); this crate wraps it so the plugin builds from its own
 # repository. Patched to the local folder inside the monorepo.
