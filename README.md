@@ -6,9 +6,9 @@ VISA — instrument discovery and SCPI, in Rust: a native VXI-11 client, raw SCP
 |---|---|
 | **Recipe** | `Docker/docker-compose.yml` — service `visa`, container `Plugin-VISA`, profile `instruments`, the default plugin image `apk-plugins:local` (built by `DISCOVERY.Engine/Docker/Dockerfile`, target `plugins`) |
 | **Binary** | `apk-visa` (`SRC/src/bin/apk-visa/`) on `apk-plugin-runner`: the scan, the heartbeat, the Write daemon and the Rescan / Clear / Refresh triggers. Was the orchestrator's `services/visa*.rs` until PLAN-3316.01 step 6.6 |
-| **Source** | `SRC/` (this repository — https://github.com/LikeDotAudio/APK.plugin.protocol.VISA.git) — `apkaudio-visa` (feature `python` for oaRustCore only — `apk-visa` never enables it), `SRC/gui`, `SRC/examples` |
-| **Workspace** | `PODS/POD.THICK/DISCOVERY.Engine/SRC/Cargo.toml`. `NODE.BareMetal/SRC/Core/Cargo.toml` (oaRustCore) still depends on it by path for its Python module, and so does `Core/ORCHESTRATOR:hunter:VISA/Cargo.toml`; the orchestrator reads the bench through `LIBRARY/LIB.BENCH` |
-| **Needs** | `PODS/POD.THICK/INSTRUMENTS/_komand/knownDevices.json` at BUILD time, through the `apkaudio-known-devices` crate (git rev from APK.plugin.instruments.VISA; patched to the local folder in the monorepo); at RUN time the declared sheets under `APK_INSTRUMENTS_DIR` (the image stages the `*.gui` / `*.komand` files at `/opt/apk/Instruments`), and the host `/dev` (bound read-only at `/host-dev`) + the tty and USB cgroup rules in the compose file for serial and USBTMC. Nothing else: the probe and the write are native |
+| **Source** | `SRC/` (this repository — https://github.com/LikeDotAudio/APK.plugin.protocol.VISA.git) — `apkaudio-visa` (one API: the `apk-visa` agent's library; the PyO3 `python` feature was retired 2026-10-30), `SRC/gui`, `SRC/examples` |
+| **Workspace** | `PODS/POD.THICK/DISCOVERY.Engine/SRC/Cargo.toml` (member `members/PLUGIN.VISA`). Nothing else links it: oaRustCore and the orchestrator dropped it (PLAN-3316.01 step 6.6) and read the bench through `LIBRARY/LIB.BENCH`; the engine takes `apkaudio-known-devices`, not this crate |
+| **Needs** | `PODS/POD.THICK/INSTRUMENTS/_komand/knownDevices.json` at BUILD time, through the `apkaudio-known-devices` crate (git rev from APK.plugin.instruments.VISA; patched to the local folder in the monorepo); at RUN time the declared sheets under `APK_INSTRUMENTS_DIR`, else config.ini `instruments_dir` (the image stages the `*.gui` / `*.komand` files at `/opt/apk/Instruments`), and the host `/dev` (bound read-only at `/host-dev`) + the tty and USB cgroup rules in the compose file for serial and USBTMC. Nothing else: the probe and the write are native |
 | **Transports** | `TCPIP::<host>::<device>::INSTR` and `TCPIP::<host>::INSTR` (VXI-11, `SRC/src/vxi11.rs`: portmapper GETPORT, create_link / device_write / device_read / device_clear / destroy_link, replies matched by xid, the link destroyed on every path out and on SIGTERM), `TCPIP::<host>::<port>::SOCKET` (raw SCPI, newline terminated), `ASRL…::INSTR` (the serial hunter, at declared or negotiated settings — never a guess; `APK_SERIAL_SETTINGS`, compose default `*=9600 7E2`, pins every port and skips the ladder), `USB<n>::0x<vid>::0x<pid>[::<serial>]::INSTR` (USBTMC through the kernel's `usbtmc` driver, `/dev/usbtmcN` matched to the resource through sysfs — `SRC/src/usbtmc.rs`). A local `GPIB…` board returns a clear error: the image carries no linux-gpib; a GPIB instrument behind a LAN gateway is `TCPIP::<gateway>::gpibN,M::INSTR` |
 | **Config** | `SRC/config.ini` `[visa]` holds EVERY tunable — timeouts, portmapper / fallback / SOCKET / gateway ports, BULK keywords, sweep subnets and concurrency, mDNS types, extra `candidates`, where the bench roster and gateway lists may be (`bench_roster`, `gateway_lists`), and the presence window the runner's tracker reads (`presence_protocols`, `presence_inactive_after_s` = the 300 s trust window). No defaults in code (`SRC/src/settings.rs`); `APK_PLUGIN_CONFIG` overrides any subset |
 | **Bus** | `APK.audio/System/Protocols/visa/Device/{Type}/{Model}/Dev<id>` (`<id>` from `apkaudio_bench::dev_id`; one retained document per instrument, `/Write` → `/Read` + `/Reply`; a mute port is `Serial_Port`, an unrecognised `*IDN?` is `Device/Unknown/Unknown/Dev<id>`), `…/Scan/State` (retained; each live one is the orchestrator's cue to redraw the Discovered tab), `…/Scan/Log`, `…/Device/Rescan`, `…/Device/Clear`, `…/Device/Refresh` (one ASRL resource), `Discovery/visa/{id}` presence (the runner's tracker), and the runner's `config` / `incoming/{state,api,telemetry,selftest*}` |
@@ -30,10 +30,11 @@ cargo run -p apkaudio-visa --example serial_probe            # one serial hunt b
 
 | Environment | What |
 |---|---|
-| `APK_INSTRUMENTS_DIR` | the instrument library; else the checkout's `PODS/POD.THICK/INSTRUMENTS`, else `/opt/apk/Instruments` |
+| `APK_INSTRUMENTS_DIR` | the instrument library; else config.ini `instruments_dir` (`/opt/apk/Instruments`). No fallback into a sibling checkout: a hand run sets it to `PODS/POD.THICK/INSTRUMENTS`, and a missing directory is said at boot |
+| `APK_BENCH_ROSTER` | the bench roster file, tried before config.ini `bench_roster`; none found is said once per hunt |
 | `APK_VISA_NO_SCAN=1` | skip the first sweep and come up on what the bus already holds |
 | `APKAUDIO_VISA_SCAN_INTERVAL_SECS`, `APKAUDIO_VISA_HEARTBEAT_SECS` | scan and heartbeat pacing |
-| `APK_SERIAL_DEV_DIR`, `APK_SERIAL_SETTINGS`, `APK_SERIAL_DENYLIST` | where the host's ttys are, pinned line settings, ports never touched |
+| `APK_SERIAL_DEV_DIR`, `APK_SERIAL_SETTINGS`, `APK_SERIAL_DENYLIST` | where the host's ttys are, pinned line settings (grammar and rule: `apkaudio_contracts::serial_settings`, shared with PLUGIN.SERIAL_COM), ports never touched |
 | `APK_ASSET_TAGS` | operator asset tags (above) |
 | `APK_PLUGIN_CONFIG` | a `config.ini` replacing the compiled-in one |
 
@@ -56,7 +57,7 @@ cargo run -p apkaudio-visa --example serial_probe            # one serial hunt b
 ## Philosophy
 
 - **Native, not wrapped.** The probe and the write are Rust — VXI-11, raw SCPI sockets, USBTMC through the
-  kernel, the serial hunter — with no Python at run time; `pyo3` is an optional feature only oaRustCore enables
+  kernel, the serial hunter — with no Python at all (the PyO3 feature is retired)
   (`SRC/Cargo.toml`, `SRC/src/bin/apk-visa/main.rs`).
 - **Every tunable is in `config.ini`, no default in code** (`SRC/src/settings.rs`).
 - **Identity is a serial, never a port.** An instrument with no serial is named by the operator's declared asset

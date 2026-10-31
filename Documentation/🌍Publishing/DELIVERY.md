@@ -5,7 +5,7 @@
 | **Source** | this repo, https://github.com/LikeDotAudio/APK.plugin.protocol.VISA.git, submodule at `PODS/POD.THICK/PLUGINS/PLUGIN.VISA`; crate `apkaudio-visa` in the `PODS/POD.THICK/DISCOVERY.Engine/SRC` workspace |
 | **Built by** | `PODS/POD.THICK/DISCOVERY.Engine/Docker/Dockerfile` (copies `PODS/POD.THICK/PLUGINS`, `LIBRARY`, `INSTRUMENTS`; `cargo build --release --locked --bins`), image `apk-plugins:local`, binary `apk-visa`; the bench stage stages the `*.gui` / `*.komand` sheets at `/opt/apk/Instruments` |
 | **Build-time input** | `PODS/POD.THICK/INSTRUMENTS/_komand/knownDevices.json`, through the `apkaudio-known-devices` crate beside it (git rev from APK.plugin.instruments.VISA; patched to the local folder in the monorepo) — an INSTRUMENTS edit needs this image rebuilt, and a standalone build sees it only once the rev is re-pinned |
-| **Also linked by** | `NODE.BareMetal/SRC/Core` (oaRustCore, feature `python`) and `Core/ORCHESTRATOR:hunter:VISA`, by path |
+| **Also linked by** | nothing (oaRustCore and the orchestrator dropped it; the engine links `apkaudio-known-devices` only) |
 | **Container** | `Plugin-VISA`, service `visa`, `extends: plugin-host` (host network), profile `instruments`; host `/dev` read-only at `/host-dev`, tty/USB cgroup rules |
 | **Lands** | the node with the instruments; topics on the pod broker. No port, no page, no live URL |
 
@@ -14,13 +14,26 @@
 ```bash
 cd PODS/POD.THICK/DISCOVERY.Engine/SRC
 cargo test -p apkaudio-visa                                        # library + apk-visa binary tests
-PYO3_PYTHON=python3 cargo test -p apkaudio-visa --features python --lib   # also the pyo3 path
 ```
 
 `Documentation/🧩Manual and Artifacts/SMOKE.md` is written by `.apk.scripts/smoke.py`.
 
 ## Not automated
 
-- No CI workflow in this repo; the `python` feature is built by nothing but oaRustCore, which the NODE.BareMetal image builds and installs.
+- CI: `.github/workflows/ci.yml` calls `plugin-ci.yml@sdk-v0.5` (standalone build against the SDK tag — red until the next SDK tag carries `serial_settings`/`visa_device`, see the audit).
 - Real instruments (GPIB gateway, 34401A meters, USBTMC scopes) are exercised only on the bench.
 - Image rebuild, submodule push and root bump (`.apk.scripts/deploy_all.py`) are run by hand.
+
+## Delivered from the 2026-10-30 audit
+
+- **One topic builder** — `src/bus_topics.rs` on `apkaudio_contracts::topics` (`visa_device`, `protocols`, `protocols_scan_log`, `visa_write_wildcard`, `sanitize_segment`), every call site routed through it — delivered by commit a5f1643 (LOOSE-sdk-plugin-visa, RP-07); the consumer test below now pins it too.
+- **No cwd-relative or sibling-repo lookups in code** — the bench roster and gateway lists are config.ini `bench_roster` / `gateway_lists` (a5f1643, RP-14), `APK_BENCH_ROSTER` is tried first and a roster found nowhere is said once per hunt naming every path and the cwd (`scanner.rs`); the instrument library is `APK_INSTRUMENTS_DIR`, else config.ini `instruments_dir` — the `CARGO_MANIFEST_DIR/../../../INSTRUMENTS` fallback is gone and a missing library is a 🛑 at boot (`main.rs` `library()`).
+- **One API: PyO3 surface retired** — the `python` feature, `pyo3`/`futures`, the cdylib and the modules behind it (`connect`, `get_idn`, `reset`, `status`, `error_check`, `resource_manager`, `proxy`, `mqtt/` with its second MQTT publisher/listener, and `pyvisa_wrapper`'s three PyVISA sessions) are deleted; nothing in the tree enabled the feature (oaRustCore and the orchestrator dropped the crate at PLAN-3316.01 6.6; checked Core's manifests and lock). Git history keeps them. The engine lockfile loses `pyo3`/`futures` from `apkaudio-visa`'s entry (handoff to DISCOVERY.Engine to commit it).
+- **Consumer contract test** — `visa_scan/pass/identified.rs` `consumer_contract`: a fake `*IDN?` sighting run through `identify` → `stamp_presence` → `dev_id` → `bus_topics::device_prefix` → `DocStore::put`, asserting the topic shape `Device/{type}/{model}/{dev}`, the `{prefix}/Write` leaf against the write wildcard, and the keys `devices_from_collected` reads (`connected` "1", fresh `verified_at`, `model`, `resource`, `serial`, `status`).
+- **Engine depends on known-devices, not on this crate** — already true: DISCOVERY.Engine `SRC/ENGINE/Cargo.toml` names `apkaudio-known-devices` only (its `reporter.rs` mentions `apkaudio_visa::device_doc` in a comment). Nothing further.
+- **Shared `APK_SERIAL_SETTINGS` parser** — `serial_hunter::{Flow, LineSettings, parse_settings}` are `apkaudio_contracts::serial_settings` re-exported; `pinned_from` resolves through `SerialPins` (serial > tty > `*`); the `serialport` translation is the extension trait `SerialportLine`. Same serde spelling, so the on-disk cache still reads. PLUGIN.SERIAL_COM uses the same module.
+- **LIB.BENCH serial rule** — `identified::usable_serial` asks `apkaudio_bench::device_doc::usable_serial` (all-zeros, none, n/a, na, unknown are placeholders) instead of its own copy.
+- **CI pinned** — `.github/workflows/ci.yml` → `plugin-ci.yml@sdk-v0.5`.
+- **RP-08 / RP-04 / RP-11 / RP-14** (from the SDK/contracts audit) — delivered by commit a5f1643.
+
+Verified: `cargo test -p apkaudio-visa` in `DISCOVERY.Engine/SRC` — 81 lib + 16 bin tests pass. Part of the plugin image `apk-plugins:local` (container Plugin-VISA).

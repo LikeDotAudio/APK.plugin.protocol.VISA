@@ -1,33 +1,20 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
 /**
- * Header: mod.rs
- * Purpose: Every PyVISA session this crate opens, and the only place one is opened.
- * Description: Each call is a whole session — open, ask, close. Nothing here holds
- *              a handle between calls, which is what lets the heartbeat and the
- *              MQTT command path touch the same instrument without arbitrating a
- *              shared one.
+ * Header: pyvisa_wrapper.rs
+ * Purpose: Reading an instrument's error-queue reply (`error_code`,
+ *          `render_error_queue`) — plain Rust over `&str`, asked by
+ *          `crate::self_test`.
  *
- * A session costs a ResourceManager, a connect and a close, so what a recurring
- * poll ASKS matters more than how often it runs. See `execute_status_and_errors`
- * for why the recurring question is `*STB?` and not `*IDN?`.
- *
- * WHAT IS BEHIND THE `python` FEATURE HERE, AND WHAT IS NOT.
- *
- * The three functions that open a session are, because they cannot exist
- * without pyo3. Reading an error-queue reply is NOT: `error_code` and
- * `render_error_queue` are plain Rust over `&str`, and `crate::self_test` --
- * which is never gated -- asks `render_error_queue` what an empty queue looks
- * like. While this whole module sat behind the feature, that call made the
- * crate fail to compile in its own default configuration, and the break was
- * invisible from the `Core` workspace because that workspace turns the feature
- * on and unifies it across the graph. PLAN-645.01.
+ * THE PyVISA SESSIONS THAT USED TO LIVE HERE ARE GONE (audit 2026-10-30 #3).
+ * `execute_write`, `execute_query` and `execute_status_and_errors` sat behind
+ * the `python` feature for oaRustCore's extension module; nothing in the tree
+ * builds that feature any more (the orchestrator dropped `apkaudio-visa` at
+ * PLAN-3316.01 step 6.6), so the crate carries one API — the agent's native
+ * VXI-11 / socket / serial / USBTMC exchange in `instrument.rs`. The name is
+ * kept so `crate::pyvisa_wrapper::render_error_queue` callers do not move;
+ * git history has the sessions.
  */
-
-#[cfg(feature = "python")]
-use pyo3::prelude::*;
-#[cfg(feature = "python")]
-use pyo3::types::PyDict;
 
 /// How many entries one check-in pops off an instrument's error queue.
 ///
@@ -35,43 +22,8 @@ use pyo3::types::PyDict;
 /// a loop — and a loop against a device generating errors as fast as they are
 /// read is a heartbeat that never returns. Thirty-two is past any real backlog
 /// and still bounded.
-#[cfg(any(feature = "python", test))]
+#[cfg(test)]
 const MAX_ERROR_DRAIN: usize = 32;
-
-#[cfg(feature = "python")]
-// Inline comment: Logic for execute_write
-pub fn execute_write(py: Python<'_>, resource_name: &str, command: &str) -> PyResult<()> {
-    let pyvisa = py.import_bound("pyvisa")?;
-    let rm = pyvisa.getattr("ResourceManager")?.call1(("@py",)).or_else(|_| pyvisa.getattr("ResourceManager")?.call0())?;
-    
-    let kwargs = PyDict::new_bound(py);
-    kwargs.set_item("open_timeout", 1500)?;
-    
-    let inst = rm.call_method("open_resource", (resource_name,), Some(&kwargs))?;
-    inst.setattr("timeout", 1500)?;
-    inst.call_method1("write", (command,))?;
-    inst.call_method0("close")?;
-    Ok(())
-}
-
-#[cfg(feature = "python")]
-// Inline comment: Logic for execute_query
-pub fn execute_query(py: Python<'_>, resource_name: &str, command: &str) -> PyResult<String> {
-    let pyvisa = py.import_bound("pyvisa")?;
-    let rm = pyvisa.getattr("ResourceManager")?.call1(("@py",)).or_else(|_| pyvisa.getattr("ResourceManager")?.call0())?;
-    
-    let kwargs = PyDict::new_bound(py);
-    kwargs.set_item("open_timeout", 1500)?;
-    
-    let inst = rm.call_method("open_resource", (resource_name,), Some(&kwargs))?;
-    inst.setattr("timeout", 1500)?;
-    inst.setattr("read_termination", "\n")?;
-    inst.setattr("write_termination", "\n")?;
-    
-    let res: String = inst.call_method1("query", (command,))?.extract()?;
-    inst.call_method0("close")?;
-    Ok(res)
-}
 
 /// The leading integer of a `:SYST:ERR?` reply, when it has one.
 ///
@@ -117,49 +69,6 @@ pub fn error_code(reply: &str) -> Option<i64> {
 /// reading it once — which is what this did before — reports the oldest error
 /// and leaves the rest to surface one per poll, thirty seconds apart, in an
 /// order that no longer matches when anything happened.
-#[cfg(feature = "python")]
-pub fn execute_status_and_errors(py: Python<'_>, resource_name: &str) -> PyResult<(Option<String>, Vec<String>)> {
-    let pyvisa = py.import_bound("pyvisa")?;
-    let rm = pyvisa.getattr("ResourceManager")?.call1(("@py",)).or_else(|_| pyvisa.getattr("ResourceManager")?.call0())?;
-    
-    let kwargs = PyDict::new_bound(py);
-    kwargs.set_item("open_timeout", 1500)?;
-    
-    let inst = rm.call_method("open_resource", (resource_name,), Some(&kwargs))?;
-    inst.setattr("timeout", 1500)?;
-    inst.setattr("read_termination", "\n")?;
-    inst.setattr("write_termination", "\n")?;
-    
-    let status = inst.call_method1("query", ("*STB?",))
-        .and_then(|res| res.extract::<String>())
-        .map(|s| s.trim().to_string())
-        .ok();
-    
-    let mut errors = Vec::new();
-    for _ in 0..MAX_ERROR_DRAIN {
-        let Ok(reply) = inst.call_method1("query", (":SYST:ERR?",)).and_then(|r| r.extract::<String>())
-        else {
-            break;
-        };
-        let reply = reply.trim().to_string();
-        match error_code(&reply) {
-            // Code 0 is the empty queue, and it is the normal way out of here.
-            Some(0) => break,
-            Some(_) => errors.push(reply),
-            // A reply that is not an error-queue reply is kept once as evidence
-            // and ends the drain. Looping on something we cannot read is how a
-            // bounded drain becomes thirty-two doomed queries per poll.
-            None => {
-                errors.push(reply);
-                break;
-            }
-        }
-    }
-    
-    inst.call_method0("close")?;
-    Ok((status, errors))
-}
-
 /// What the `error` topic holds for a drained queue.
 ///
 /// An empty queue renders as SCPI's own all-clear string rather than as an empty

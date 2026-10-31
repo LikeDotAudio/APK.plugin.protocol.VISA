@@ -58,17 +58,23 @@ fn main() {
     )
 }
 
-/// The instrument library: `APK_INSTRUMENTS_DIR`, else the checkout this was
-/// compiled out of (`PODS/POD.THICK/INSTRUMENTS`), else the image's copy.
+/// The instrument library: `APK_INSTRUMENTS_DIR`, else config.ini
+/// `instruments_dir`. It used to fall back to the checkout this was compiled
+/// out of (`CARGO_MANIFEST_DIR/../../../INSTRUMENTS`, a sibling repo); now a
+/// missing library is said, by name, at boot (audit 2026-10-30 #2).
 fn library() -> PathBuf {
-    if let Some(dir) = std::env::var_os("APK_INSTRUMENTS_DIR").filter(|d| !d.is_empty()) {
-        return PathBuf::from(dir);
+    let (dir, from) = match std::env::var_os("APK_INSTRUMENTS_DIR").filter(|d| !d.is_empty()) {
+        Some(dir) => (PathBuf::from(dir), "APK_INSTRUMENTS_DIR"),
+        None => (PathBuf::from(&apkaudio_visa::settings::settings().instruments_dir), "config.ini instruments_dir"),
+    };
+    if !dir.is_dir() {
+        eprintln!(
+            "🛑 [VISA] instrument library {} ({from}) is not a directory — no .komand table or panel template will be found. \
+             Set APK_INSTRUMENTS_DIR to the INSTRUMENTS checkout.",
+            dir.display()
+        );
     }
-    let checkout = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../INSTRUMENTS"));
-    if checkout.is_dir() {
-        return checkout;
-    }
-    PathBuf::from("/opt/apk/Instruments")
+    dir
 }
 
 fn no_scan() -> bool {

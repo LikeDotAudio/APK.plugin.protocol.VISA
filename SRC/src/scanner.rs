@@ -485,7 +485,21 @@ pub fn hunt_for_devices() -> Vec<String> {
         }
     }
 
-    for path in &s.bench_roster {
+    // APK_BENCH_ROSTER first, then config.ini's list; NOT FOUND IS SAID once
+    // per hunt, naming where it looked (audit 2026-10-30 #2).
+    let mut roster_paths: Vec<String> = std::env::var("APK_BENCH_ROSTER")
+        .ok()
+        .filter(|p| !p.trim().is_empty())
+        .into_iter()
+        .collect();
+    roster_paths.extend(s.bench_roster.iter().cloned());
+    if !roster_paths.iter().any(|p| std::path::Path::new(p).is_file()) {
+        eprintln!(
+            "⚠️  [VISA-RUST] no bench roster at any of {roster_paths:?} (cwd {:?}) — set APK_BENCH_ROSTER or config.ini bench_roster",
+            std::env::current_dir().unwrap_or_default()
+        );
+    }
+    for path in &roster_paths {
         if let Ok(content) = fs::read_to_string(path) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
                 if let Some(devs) = v.get("devices").and_then(|d| d.as_array()) {

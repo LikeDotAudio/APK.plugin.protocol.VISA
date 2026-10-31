@@ -2,63 +2,33 @@
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
 //! A complete line configuration and its `serialport` translation.
 
-use serde::{Deserialize, Serialize};
 use serialport::{DataBits, FlowControl, Parity, StopBits};
 
-/// Flow control, as a value that survives a round trip through the cache.
-///
-/// This is an enum rather than the obvious `&'static str` because the cache is
-/// JSON on disk: a borrowed string cannot be deserialized into an owned struct,
-/// and a `String` would let a typo become a silently-unmatched rung.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Flow {
-    None,
-    XonXoff,
-    RtsCts,
+/// THE CONTRACT'S TYPES (audit 2026-10-30, `APK_SERIAL_SETTINGS` parser):
+/// `apkaudio_contracts::serial_settings::{Flow, LineSettings}` have the same
+/// fields and the same serde spelling (`flow` lowercase) as the copies this
+/// file held, so the on-disk cache still reads. PLUGIN.SERIAL_COM uses the
+/// same module. Only the `serialport` translation is this crate's, as an
+/// extension trait.
+pub use apkaudio_contracts::serial_settings::{Flow, LineSettings};
+
+/// `LineSettings` → `serialport`'s builder values.
+pub(super) trait SerialportLine {
+    fn data_bits(&self) -> DataBits;
+    fn parity_bits(&self) -> Parity;
+    fn stop(&self) -> StopBits;
+    fn flow_control(&self) -> FlowControl;
 }
 
-impl Flow {
-    pub fn label(&self) -> &'static str {
-        match self {
-            Flow::None => "none",
-            Flow::XonXoff => "xonxoff",
-            Flow::RtsCts => "rtscts",
-        }
-    }
-}
-
-/// One rung of the ladder: a complete line configuration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
-pub struct LineSettings {
-    pub baud: u32,
-    pub bits: u8,
-    /// `N`, `E` or `O`.
-    pub parity: char,
-    pub stop_bits: u8,
-    pub flow: Flow,
-}
-
-impl LineSettings {
-    pub fn label(&self) -> String {
-        format!(
-            "{} {}{}{} {}",
-            self.baud,
-            self.bits,
-            self.parity,
-            self.stop_bits,
-            self.flow.label()
-        )
-    }
-
-    pub(super) fn bits(&self) -> DataBits {
+impl SerialportLine for LineSettings {
+    fn data_bits(&self) -> DataBits {
         match self.bits {
             7 => DataBits::Seven,
             _ => DataBits::Eight,
         }
     }
 
-    pub(super) fn parity(&self) -> Parity {
+    fn parity_bits(&self) -> Parity {
         match self.parity {
             'E' => Parity::Even,
             'O' => Parity::Odd,
@@ -66,14 +36,14 @@ impl LineSettings {
         }
     }
 
-    pub(super) fn stop_bits(&self) -> StopBits {
+    fn stop(&self) -> StopBits {
         match self.stop_bits {
             2 => StopBits::Two,
             _ => StopBits::One,
         }
     }
 
-    pub(super) fn flow(&self) -> FlowControl {
+    fn flow_control(&self) -> FlowControl {
         match self.flow {
             Flow::XonXoff => FlowControl::Software,
             Flow::RtsCts => FlowControl::Hardware,
@@ -99,6 +69,15 @@ pub const FALLBACK_SETTINGS: LineSettings = LineSettings {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_serialport_translation_reads_every_field() {
+        let s = LineSettings { baud: 9600, bits: 7, parity: 'E', stop_bits: 2, flow: Flow::RtsCts };
+        assert_eq!(s.data_bits(), DataBits::Seven);
+        assert_eq!(s.parity_bits(), Parity::Even);
+        assert_eq!(s.stop(), StopBits::Two);
+        assert_eq!(s.flow_control(), FlowControl::Hardware);
+    }
 
     #[test]
     fn settings_label_round_trips_the_fields_an_operator_needs() {

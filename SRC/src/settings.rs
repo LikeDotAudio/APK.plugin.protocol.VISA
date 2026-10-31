@@ -109,6 +109,10 @@ pub struct Settings {
     pub bench_roster: Vec<String>,
     /// Where an extra JSON list of addresses to sweep may be, tried in order.
     pub gateway_lists: Vec<String>,
+    /// The instrument library (INSTRUMENTS: `.komand` tables, `.gui`
+    /// templates). `APK_INSTRUMENTS_DIR` overrides it. No compile-time
+    /// fallback into a sibling checkout (audit 2026-10-30 #2).
+    pub instruments_dir: String,
 
     // ── mDNS ────────────────────────────────────────────────────────────
     pub mdns_service_types: Vec<String>,
@@ -187,6 +191,7 @@ impl Settings {
             candidates: r.list("candidates")?,
             bench_roster: r.list("bench_roster")?,
             gateway_lists: r.list("gateway_lists")?,
+            instruments_dir: r.text("instruments_dir")?,
             mdns_service_types: r.list("mdns_service_types")?,
             mdns_window: r.ms("mdns_window_ms")?,
             mdns_poll: r.ms("mdns_poll_ms")?,

@@ -5,6 +5,7 @@
 use std::time::Duration;
 
 use super::LineSettings;
+use super::line_settings::SerialportLine;
 
 /// The node to OPEN for a port whose identity is `path` (`/dev/ttyUSB0`).
 ///
@@ -44,10 +45,10 @@ pub fn open_port(
     timeout: Duration,
 ) -> Result<Box<dyn serialport::SerialPort>, String> {
     let mut port = serialport::new(device_node(path), settings.baud)
-        .data_bits(settings.bits())
-        .parity(settings.parity())
-        .stop_bits(settings.stop_bits())
-        .flow_control(settings.flow())
+        .data_bits(settings.data_bits())
+        .parity(settings.parity_bits())
+        .stop_bits(settings.stop())
+        .flow_control(SerialportLine::flow_control(&settings))
         .timeout(timeout)
         .open()
         .map_err(|e| format!("{path}: {e}"))?;

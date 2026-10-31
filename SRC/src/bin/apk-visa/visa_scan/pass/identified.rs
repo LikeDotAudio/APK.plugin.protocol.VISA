@@ -21,16 +21,14 @@ pub(super) fn identify(dev: &str, parsed: &serde_json::Value) -> (Doc, String, S
 }
 
 /// The instrument's serial, trimmed, and whether it is meaningful enough to
-/// key identity on.
+/// key identity on — LIB.BENCH's one rule (`device_doc::usable_serial`: all
+/// zeros, empty, none, n/a, na, unknown are placeholders), not a private copy.
 ///
 /// This bench has four HP 34401A DMMs that all report serial "0"; keying on
 /// (model, serial) alone would silently merge four real instruments into one.
 pub(super) fn usable_serial(merged: &Doc) -> (String, bool) {
     let serial = merged.get("serial").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
-    let serial_is_usable = !serial.is_empty()
-        && serial != "0"
-        && !serial.eq_ignore_ascii_case("none")
-        && !serial.eq_ignore_ascii_case("n/a");
+    let serial_is_usable = apkaudio_bench::device_doc::usable_serial(&serial).is_some();
     (serial, serial_is_usable)
 }
 
@@ -76,4 +74,66 @@ pub(super) fn stamp_presence(merged: &mut Doc) -> bool {
         );
     }
     is_online
+}
+
+/// THE CONSUMER'S CONTRACT (audit 2026-10-30 #4). The orchestrator's panel
+/// builder (`NODE.BareMetal … ORCHESTRATOR:hunter:VISA/src/instruments/
+/// collected.rs` `devices_from_collected`) takes a VISA device as: a retained
+/// document under `System/Protocols/visa/Device/{type}/{model}/{dev}`, whose
+/// `{type}` segment picks the console template, whose `connected` reads "1"
+/// and whose `verified_at` is fresh (`device_doc::is_fresh`), with `model`,
+/// `resource` and `serial`, and whose `{prefix}/Write` is the write daemon's
+/// leaf. A fake sighting is run through the same pure steps the scan publishes
+/// with, and every one of those is asserted.
+#[cfg(test)]
+mod consumer_contract {
+    use super::*;
+    use apkaudio_bench::device_doc;
+
+    fn matches(filter: &str, topic: &str) -> bool {
+        let (f, t): (Vec<&str>, Vec<&str>) = (filter.split('/').collect(), topic.split('/').collect());
+        f.len() == t.len() && f.iter().zip(&t).all(|(a, b)| *a == "+" || a == b)
+    }
+
+    #[test]
+    fn a_fake_sighting_publishes_what_the_panel_builder_reads() {
+        let answer = serde_json::json!({
+            "manufacturer": "HEWLETT-PACKARD", "model": "34401A", "serial": "3146A12345",
+            "firmware": "11-5-2", "raw_idn": "HEWLETT-PACKARD,34401A,3146A12345,11-5-2",
+        });
+        let resource = "TCPIP::10.0.0.9::gpib0,22::INSTR";
+        let (mut doc, model, device_type) = identify(resource, &answer);
+        let (serial, usable) = usable_serial(&doc);
+        assert!(usable, "a real serial keys identity");
+        assert!(stamp_presence(&mut doc), "an answer is presence");
+        let dev_id = apkaudio_bench::dev_id::dev_id(resource, &serial);
+        let prefix = apkaudio_visa::bus_topics::device_prefix(&device_type, &model, &dev_id);
+
+        // The topic shape.
+        let root = format!("{}/", apkaudio_visa::bus_topics::device_root());
+        assert!(prefix.starts_with(&root), "{prefix}");
+        let tail: Vec<&str> = prefix[root.len()..].split('/').collect();
+        assert_eq!(tail.len(), 3, "Device/{{type}}/{{model}}/{{dev}}: {prefix}");
+        assert_eq!(tail[0], apkaudio_contracts::topics::sanitize_segment(&device_type), "the category segment is the type");
+        assert!(matches(&apkaudio_visa::bus_topics::write_wildcard(), &format!("{prefix}/Write")));
+
+        // The document, as the retained payload a reader parses back.
+        let payload = device_doc::DocStore::new().put(&prefix, doc);
+        let read = device_doc::parse(payload.as_bytes()).expect("the retained payload is a JSON object");
+        assert_eq!(device_doc::text(&read, "connected"), "1");
+        assert!(device_doc::is_fresh(&read, device_doc::now_secs()), "verified_at is fresh");
+        assert!(device_doc::claims_presence(&read));
+        assert_eq!(device_doc::text(&read, "model"), "34401A");
+        assert_eq!(device_doc::text(&read, "resource"), resource);
+        assert_eq!(device_doc::usable_serial(&device_doc::text(&read, "serial")).as_deref(), Some("3146A12345"));
+        assert_eq!(device_doc::text(&read, "status"), "identified");
+    }
+
+    #[test]
+    fn a_placeholder_serial_is_not_an_identity() {
+        for raw in ["0", "000", "", "none", "N/A", "unknown"] {
+            let doc: Doc = serde_json::from_value(serde_json::json!({ "serial": raw })).unwrap();
+            assert!(!usable_serial(&doc).1, "{raw:?}");
+        }
+    }
 }

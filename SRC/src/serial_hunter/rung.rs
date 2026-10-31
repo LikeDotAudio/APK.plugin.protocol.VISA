@@ -8,6 +8,7 @@ use std::time::Duration;
 use super::idn::legible;
 use super::ladder::{rung_timeout, DIALECTS};
 use super::{device_node, Idn, LineSettings};
+use super::line_settings::SerialportLine;
 
 /// Ask one port, configured one way, who it is.
 ///
@@ -32,10 +33,10 @@ pub(super) fn try_rung(path: &str, settings: LineSettings, pinned: bool) -> Resu
         rung_timeout(settings.baud, 8)
     };
     let mut port = serialport::new(device_node(path), settings.baud)
-        .data_bits(settings.bits())
-        .parity(settings.parity())
-        .stop_bits(settings.stop_bits())
-        .flow_control(settings.flow())
+        .data_bits(settings.data_bits())
+        .parity(settings.parity_bits())
+        .stop_bits(settings.stop())
+        .flow_control(SerialportLine::flow_control(&settings))
         .timeout(timeout)
         .open()
         .map_err(|e| e.to_string())?;

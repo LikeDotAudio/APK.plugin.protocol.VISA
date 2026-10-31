@@ -2,32 +2,12 @@
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
 //! `APK_SERIAL_SETTINGS` — the operator's declared settings, the ladder's off switch.
 
-use super::{Flow, LineSettings, UsbIdentity};
+use super::{LineSettings, UsbIdentity};
 
-/// Parse `9600 7E2` or `9600 7E2 rtscts` (the shape [`LineSettings::label`]
-/// prints) back into settings. Flow defaults to none.
-pub fn parse_settings(text: &str) -> Option<LineSettings> {
-    let mut words = text.split_whitespace();
-    let baud: u32 = words.next()?.parse().ok()?;
-    let framing: Vec<char> = words.next()?.to_ascii_uppercase().chars().collect();
-    let (bits, parity, stop_bits) = match framing.as_slice() {
-        [b @ ('7' | '8'), p @ ('N' | 'E' | 'O'), s @ ('1' | '2')] => {
-            (*b as u8 - b'0', *p, *s as u8 - b'0')
-        }
-        _ => return None,
-    };
-    let flow = match words.next().map(|w| w.to_ascii_lowercase()) {
-        None => Flow::None,
-        Some(w) if w == "none" => Flow::None,
-        Some(w) if w == "xonxoff" => Flow::XonXoff,
-        Some(w) if w == "rtscts" => Flow::RtsCts,
-        Some(_) => return None,
-    };
-    if words.next().is_some() {
-        return None;
-    }
-    Some(LineSettings { baud, bits, parity, stop_bits, flow })
-}
+/// Parse `9600 7E2` or `9600 7E2 rtscts` — the contract's parser
+/// (`apkaudio_contracts::serial_settings`, vectors in
+/// contracts/vectors/serial_settings.json), shared with PLUGIN.SERIAL_COM.
+pub use apkaudio_contracts::serial_settings::parse_settings;
 
 /// The settings the operator declared for this port, if any.
 ///
@@ -43,36 +23,25 @@ pub fn parse_settings(text: &str) -> Option<LineSettings> {
 /// follows the meter to whatever port it is replugged into) or `*`. The most
 /// specific key wins: adapter serial, then tty name, then `*`.
 pub fn pinned_settings(name: &str, usb: Option<&UsbIdentity>) -> Option<LineSettings> {
-    let spec = std::env::var("APK_SERIAL_SETTINGS").ok()?;
+    let spec = std::env::var(apkaudio_contracts::serial_settings::ENV).ok()?;
     pinned_from(&spec, name, usb.map(|u| u.serial.as_str()).unwrap_or(""))
 }
 
-/// [`pinned_settings`] with the spec passed in, testable without the environment.
+/// [`pinned_settings`] with the spec passed in, testable without the
+/// environment. The rule (serial > tty name > `*`, `/dev/` ignored) is the
+/// contract's `SerialPins`; this only says what it could not read.
 pub(super) fn pinned_from(spec: &str, name: &str, usb_serial: &str) -> Option<LineSettings> {
-    let mut by_serial = None;
-    let mut by_name = None;
-    let mut by_default = None;
-    for entry in spec.split(',') {
-        let Some((key, value)) = entry.split_once('=') else { continue };
-        let key = key.trim().trim_start_matches("/dev/");
-        let Some(settings) = parse_settings(value) else {
-            eprintln!("   🛑 [SERIAL] APK_SERIAL_SETTINGS: cannot read `{}` — ignored", entry.trim());
-            continue;
-        };
-        if !usb_serial.is_empty() && key == usb_serial {
-            by_serial = Some(settings);
-        } else if key == name {
-            by_name = Some(settings);
-        } else if key == "*" {
-            by_default = Some(settings);
-        }
+    let pins = apkaudio_contracts::serial_settings::SerialPins::parse(spec);
+    for bad in &pins.rejected {
+        eprintln!("   🛑 [SERIAL] APK_SERIAL_SETTINGS: cannot read `{bad}` — ignored");
     }
-    by_serial.or(by_name).or(by_default)
+    pins.for_port(name, usb_serial)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use super::super::Flow;
 
     #[test]
     fn declared_settings_parse_the_shape_the_label_prints() {

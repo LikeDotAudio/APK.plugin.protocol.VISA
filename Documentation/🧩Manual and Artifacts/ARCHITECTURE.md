@@ -45,5 +45,7 @@ visa/heartbeat:    pacing → probe → verdict → sighting (presence)
 | `src/bus_topics.rs` | every topic `apk-visa` names, built by the contract (`topics::{visa_device, protocols, protocols_scan_log, visa_write_wildcard}`) |
 | `src/self_test.rs` | the runner's self test |
 | `src/bin/apk-visa/` | the agent (scan, heartbeat, write daemon, triggers) |
-| `src/resource_manager.rs`, `error_check.rs`, `mqtt/`, `connect.rs`, … | the `python` feature only (oaRustCore's module); never in `apk-visa` |
+| `src/pyvisa_wrapper.rs` | the error-queue reader the self test asks (the PyO3 sessions, `mqtt/`, `connect.rs`, `resource_manager.rs` … were retired with the `python` feature, 2026-10-30) |
+| `src/bus_topics.rs` | every topic `apk-visa` names, on `apkaudio_contracts::topics` |
+| `visa_scan/pass/identified.rs` `consumer_contract` | the test that pins the topic shape and document keys the orchestrator's panel builder reads |
 | `gui/` | `manifest.json` and panels for the two families this crate emits: `Serial_Port`, `Unknown_Instrument` |

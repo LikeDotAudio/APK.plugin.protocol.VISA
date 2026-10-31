@@ -4,7 +4,8 @@ version = "0.1.0"
 edition = "2024"
 [lib]
 name = "apkaudio_visa"
-crate-type = ["cdylib", "rlib"]
+# rlib only: the cdylib was the PyO3 extension module, retired with the
+# `python` feature (audit 2026-10-30 #3).
 
 [dependencies]
 # The bus credentials policy (which environment variables carry them), shared
@@ -17,14 +18,10 @@ apkaudio-bench = { git = "https://github.com/LikeDotAudio/APK.lib.BENCH", rev = 
 # copy, many readers); this crate wraps it so the plugin builds from its own
 # repository. Patched to the local folder inside the monorepo.
 apkaudio-known-devices = { git = "https://github.com/LikeDotAudio/APK.plugin.instruments.VISA", rev = "2680ce3d5534878b239feb709dadca541ec7e61a" }
-futures = { version = "0.3", optional = true }
-# NOT optional since `apk-visa` (PLAN-3316.01 step 6.6): the agent binary runs
-# on a tokio runtime, and cargo has no bin-only dependencies. The `python`
-# feature still names it, so the extension module is built exactly as before.
+# The agent binary runs on a tokio runtime.
 tokio = { version = "1.35", features = ["full"] }
 # The runner every plugin container is built on: config, will, self test, api.
 apk-plugin-runner = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v0.5" }
-pyo3 = { version = "0.21.2", features = ["extension-module"], optional = true }
 mdns-sd = "0.20.0"
 regex = "1.12.4"
 serde = { version = "1.0.228", features = ["derive"] }
@@ -36,9 +33,6 @@ rumqttc = "0.24"
 # bits, flow control and DTR were whatever the port was last left at — a serial
 # instrument could not be negotiated with, only guessed at.
 serialport = { version = "4.9.0", default-features = false }
-
-[features]
-python = ["dep:pyo3", "dep:futures"]
 
 # The VISA agent as its own container (PLAN-3316.01 step 6.6).
 [[bin]]
