@@ -33,14 +33,12 @@ fn load_kb() -> HashMap<String, DeviceInfo> {
     // Every layout is tried at every ancestor: the checkout's own spelling from
     // the repository root and from PODS/POD.THICK. Missing everywhere is not an
     // error here: EMBEDDED_KB is the fallback, and it is always present.
-    const ON_DISK: [&str; 2] = [
-        "PODS/POD.THICK/INSTRUMENTS/_komand/knownDevices.json",
-        "INSTRUMENTS/_komand/knownDevices.json",
-    ];
+    // The suffixes are config (`known_devices` in config.ini, RP-14), not code.
+    let on_disk = &crate::settings::settings().known_devices;
     let mut candidates: Vec<std::path::PathBuf> = Vec::new();
     if let Ok(mut dir) = std::env::current_dir() {
         loop {
-            for suffix in ON_DISK {
+            for suffix in on_disk {
                 candidates.push(dir.join(suffix));
             }
             if !dir.pop() {
