@@ -76,13 +76,9 @@ pub(crate) fn spawn_visa_heartbeat(
         return;
     }
     tokio::spawn(async move {
-        let mut mqttoptions =
-            rumqttc::MqttOptions::new("apkaudio-visa-heartbeat", &mqtt_host, mqtt_port);
-        mqttoptions.set_keep_alive(std::time::Duration::from_secs(30));
-        if let Some((username, password)) = apkaudio_contracts::broker_auth::credentials() {
-            mqttoptions.set_credentials(username, password);
-        }
-        let (client, mut connection) = rumqttc::Client::new(mqttoptions, 10);
+        // The runner's session constructor (W02).
+        let (client, mut connection) =
+            apk_plugin_runner::session::Session::new("visa", "heartbeat").to(&mqtt_host, mqtt_port).capacity(10).connect();
         std::thread::spawn(move || {
             apkaudio_contracts::broker_backoff::drain(
                 "visa",

@@ -37,3 +37,4 @@ cargo test -p apkaudio-visa                                        # library + a
 - **RP-08 / RP-04 / RP-11 / RP-14** (from the SDK/contracts audit) — delivered by commit a5f1643.
 
 Verified: `cargo test -p apkaudio-visa` in `DISCOVERY.Engine/SRC` — 81 lib + 16 bin tests pass. Part of the plugin image `apk-plugins:local` (container Plugin-VISA).
+- **SDK bus session** (W02) — the four hand-built `MqttOptions` (scanner, write daemon, heartbeat, boot harvest) are `apk_plugin_runner::session::Session::new("visa", <role>)`: credentials, keep-alive and a per-process client id from the runner (the fixed `apkaudio-visa-*` ids could collide between two nodes on one broker). Verified: 81 + 16 tests pass.

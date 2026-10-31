@@ -49,16 +49,15 @@ pub(crate) fn harvest_retained_documents(
 ) -> std::collections::HashMap<String, (String, Option<serde_json::Map<String, serde_json::Value>>)> {
     use std::collections::HashMap;
 
-    let mut opts = rumqttc::MqttOptions::new("apkaudio-visa-retained-harvest", host, port);
-    opts.set_keep_alive(std::time::Duration::from_secs(5));
+    // The runner's session constructor (W02): credentials, a per-process id.
     // The device tree carries retained readings past the 10 KB default; one
     // of them used to drop this connection and end the harvest a third in.
-    let max = settings().mqtt_max_packet_bytes;
-    opts.set_max_packet_size(max, max);
-    if let Some((username, password)) = apkaudio_contracts::broker_auth::credentials() {
-        opts.set_credentials(username, password);
-    }
-    let (client, mut connection) = rumqttc::Client::new(opts, 64);
+    let (client, mut connection) = apk_plugin_runner::session::Session::new("visa", "harvest")
+        .to(host, port)
+        .keep_alive(std::time::Duration::from_secs(5))
+        .max_packet(settings().mqtt_max_packet_bytes)
+        .capacity(64)
+        .connect();
     // DONE WHEN THE MARKER COMES BACK, NOT WHEN A CLOCK SAYS SO. A fixed 1.5 s
     // window adopted 19 of ~30 retained documents on a busy broker, and the
     // ones it missed were never cleaned up or warm-started. The broker sends a

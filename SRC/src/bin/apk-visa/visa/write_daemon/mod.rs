@@ -26,19 +26,19 @@ pub(crate) fn spawn_visa_write_daemon(
     daemon_port: u16,
 ) {
     println!("🚀 [VISA AGENT] Starting MQTT Daemon for live SCPI commands + rescan/clear triggers...");
-    let mut mqttoptions_sub = rumqttc::MqttOptions::new("apkaudio-visa-daemon", &daemon_host, daemon_port);
-    mqttoptions_sub.set_keep_alive(std::time::Duration::from_secs(30));
-    if let Some((username, password)) = apkaudio_contracts::broker_auth::credentials() {
-        mqttoptions_sub.set_credentials(username, password);
-    }
+    // The runner's session constructor (W02): credentials, keep-alive 30 s,
+    // a per-process client id.
     // An instrument reply can be far larger than a control value. One N9340B
     // trace is 461 samples — roughly 8 KB of text — and asking for all four
     // plus the span returns about 31 KB. rumqttc's default packet limit is
     // 10 KB, so those publishes were dropped on send: the query ran, the
     // instrument answered, and nothing ever appeared on the bus. Matches the
     // 256 MB the KOMAND agent already allows on its side.
-    mqttoptions_sub.set_max_packet_size(settings().mqtt_max_packet_bytes, settings().mqtt_max_packet_bytes);
-    let (mqtt_client_sub, mqtt_connection_sub) = rumqttc::Client::new(mqttoptions_sub, 10);
+    let (mqtt_client_sub, mqtt_connection_sub) = apk_plugin_runner::session::Session::new("visa", "write")
+        .to(&daemon_host, daemon_port)
+        .max_packet(settings().mqtt_max_packet_bytes)
+        .capacity(10)
+        .connect();
 
     // THERE IS A SECOND CONSUMER OF THIS EXACT FILTER, AND IT IS NOT REACHED.
     //

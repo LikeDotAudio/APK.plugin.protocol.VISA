@@ -2,15 +2,13 @@
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
 //! The scanner's own bus client, and the plain thread that drains it.
 
-/// Connect as `apkaudio-visa-scanner` and drain the connection on its own OS
+/// Connect (runner session, role `scanner`) and drain the connection on its own OS
 /// thread (rumqttc's sync iterator blocks).
 pub(in crate::visa_scan) fn connect(host: &str, port: u16) -> rumqttc::Client {
-    let mut mqttoptions = rumqttc::MqttOptions::new("apkaudio-visa-scanner", host, port);
-    mqttoptions.set_keep_alive(std::time::Duration::from_secs(30));
-    if let Some((username, password)) = apkaudio_contracts::broker_auth::credentials() {
-        mqttoptions.set_credentials(username, password);
-    }
-    let (mqtt_client, mut mqtt_connection) = rumqttc::Client::new(mqttoptions, 10);
+    // The runner's session constructor (W02): credentials, keep-alive 30 s,
+    // a per-process client id (was the fixed `apkaudio-visa-scanner`).
+    let (mqtt_client, mut mqtt_connection) =
+        apk_plugin_runner::session::Session::new("visa", "scanner").to(host, port).capacity(10).connect();
 
     std::thread::spawn(move || {
         apkaudio_contracts::broker_backoff::drain(
