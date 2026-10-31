@@ -3,7 +3,7 @@
 //! The heartbeat task: one real `*IDN?` probe per tick, the stale sweep over
 //! every device, and the verdict turned into a document patch.
 
-use super::pacing::{heartbeat_pause, rotation_fits};
+use super::pacing::{heartbeat_pause, proof_period, rotation_fits, rotation_survives_a_miss};
 use super::verdict::{heartbeat_verdict, HeartbeatVerdict};
 use crate::visa::narration::scan_log;
 use crate::visa::probe::run_visa_probe;
@@ -14,8 +14,10 @@ use crate::visa::sighting::claim_presence;
 ///
 /// ONE instrument is probed per tick, round-robin. This is the LONGEST pause:
 /// `heartbeat_pause` shortens it whenever the bench is large enough that a
-/// rotation would outrun `device_doc::VERIFIED_TTL_SECS` (a 24-instrument bench
-/// runs at 7 s, so each instrument is re-verified every ~4 minutes).
+/// rotation would outrun ONE PROOF PERIOD (`VERIFIED_TTL_SECS` / 3 = 100 s), so
+/// a missed probe costs a period, not the instrument (ROAD-3459); a bench too
+/// big for that (above ~16 instruments at the probe ceiling) fits the whole
+/// window instead, and says so.
 ///
 /// That used to have to beat `ONLINE_WINDOW_SECONDS` (15 min) in
 /// `discovered.rs`, because a row was green while its timestamp was fresh. It
@@ -99,6 +101,7 @@ pub(crate) fn spawn_visa_heartbeat(
         let mut online_since: std::collections::HashMap<String, u64> = Default::default();
         let mut cursor: usize = 0;
         let mut warned_overfull = false;
+        let mut warned_thin = false;
 
         loop {
             // THE PAUSE FOLLOWS THE BENCH SIZE. One device per tick, and every
@@ -112,6 +115,14 @@ pub(crate) fn spawn_visa_heartbeat(
                     "{count} instruments cannot all be re-verified within {}s at one probe per tick — \
                      the ones not reached in time will read stale until they are",
                     device_doc::VERIFIED_TTL_SECS));
+            } else if rotation_fits(pause, count) && !rotation_survives_a_miss(pause, count) && !warned_thin {
+                // ROAD-3459: it fits the window but not one proof period, so a
+                // single missed probe can bury an instrument that still answers.
+                warned_thin = true;
+                scan_log(&client, "warn", format!(
+                    "{count} instruments: a rotation takes longer than one {}s proof period — \
+                     one missed probe can bury a live instrument",
+                    proof_period().as_secs()));
             }
             tokio::time::sleep(pause).await;
 
