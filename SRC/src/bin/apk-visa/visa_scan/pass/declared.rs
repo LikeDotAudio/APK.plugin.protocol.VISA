@@ -44,9 +44,7 @@ pub(super) async fn publish_declared(
     }
     for d in declared {
         let dev_id = apkaudio_bench::dev_id::dev_id(&d.resource, "");
-        let topic_prefix = format!(
-            "APK.audio/System/Protocols/visa/Device/{}/{}/{}",
-            d.dtype.replace(' ', "_"), d.model.replace(' ', "_"), dev_id);
+        let topic_prefix = apkaudio_visa::bus_topics::device_prefix(&d.dtype, &d.model, &dev_id);
         scan_topic_to_resource.insert(topic_prefix.clone(), d.resource.clone());
         if d.listen_only {
             listen_only.lock().unwrap().insert(d.resource.clone());

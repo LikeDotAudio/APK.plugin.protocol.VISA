@@ -104,6 +104,11 @@ pub struct Settings {
     pub route_probe: String,
     /// VISA resources always offered to the probe, beside what was found.
     pub candidates: Vec<String>,
+    /// Where the bench roster may be, tried in order; the first that parses
+    /// wins.
+    pub bench_roster: Vec<String>,
+    /// Where an extra JSON list of addresses to sweep may be, tried in order.
+    pub gateway_lists: Vec<String>,
 
     // ── mDNS ────────────────────────────────────────────────────────────
     pub mdns_service_types: Vec<String>,
@@ -180,6 +185,8 @@ impl Settings {
             sweep_subnets: r.list("sweep_subnets")?,
             route_probe: r.text("route_probe")?,
             candidates: r.list("candidates")?,
+            bench_roster: r.list("bench_roster")?,
+            gateway_lists: r.list("gateway_lists")?,
             mdns_service_types: r.list("mdns_service_types")?,
             mdns_window: r.ms("mdns_window_ms")?,
             mdns_poll: r.ms("mdns_poll_ms")?,
@@ -298,6 +305,18 @@ mod tests {
         assert!(s.gateway_margin > Duration::ZERO);
         assert!(s.probe_io_timeout < s.probe_deadline);
         assert!(!s.bulk_keywords.is_empty());
+        assert!(!s.bench_roster.is_empty());
+    }
+
+    /// The presence window the runner reads is the trust window, and nothing
+    /// longer (RP-11): `presence_inactive_after_s` == `VERIFIED_TTL_SECS`.
+    #[test]
+    fn the_presence_window_is_the_trust_window() {
+        let config = apk_plugin_runner::ini_to_json(CONFIG_INI);
+        let (protocols, after) = apk_plugin_runner::presence::settings_from_config(&config, SECTION)
+            .expect("config.ini declares presence_protocols");
+        assert_eq!(protocols, vec!["visa".to_string()]);
+        assert_eq!(after, Some(Duration::from_secs(apkaudio_bench::device_doc::VERIFIED_TTL_SECS)));
     }
 
     #[test]

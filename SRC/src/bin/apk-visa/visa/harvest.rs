@@ -66,10 +66,11 @@ pub(crate) fn harvest_retained_documents(
     // subscribe, so a marker published once both SUBACKs are in arrives after
     // the last of them. `harvest_ceiling_ms` only bounds a broker that never
     // returns it.
-    let marker = format!("APK.audio/System/Protocols/visa/Harvest/{}-{}", std::process::id(),
-        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0));
+    let marker = apkaudio_visa::bus_topics::harvest_marker(&format!("{}-{}", std::process::id(),
+        std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_nanos()).unwrap_or(0)));
+    let device_root = apkaudio_visa::bus_topics::device_root();
     if client
-        .subscribe("APK.audio/System/Protocols/visa/Device/#", rumqttc::QoS::AtLeastOnce)
+        .subscribe(apkaudio_visa::bus_topics::device_tree(), rumqttc::QoS::AtLeastOnce)
         .and_then(|_| client.subscribe(marker.as_str(), rumqttc::QoS::AtLeastOnce))
         .is_err()
     {
@@ -112,7 +113,7 @@ pub(crate) fn harvest_retained_documents(
             // Still read, so the first boot after the migration adopts — and
             // then wipes — the old per-field rows.
             if let Some((prefix, key)) = p.topic.rsplit_once('/') {
-                if prefix.contains("/Device/") && prefix != "APK.audio/System/Protocols/visa/Device" {
+                if prefix.contains("/Device/") && prefix != device_root {
                     let entry = prefixes.entry(prefix.to_string()).or_default();
                     if key == "resource" {
                         // Clipped and trimmed: this becomes an address the probe

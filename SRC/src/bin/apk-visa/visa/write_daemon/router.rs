@@ -8,7 +8,7 @@ use apkaudio_bench::trigger::is_truthy as is_truthy_trigger;
 use super::queue::{enqueue, WriteQueue};
 use super::refresh::refresh_serial;
 use super::reply::publish_reply;
-use super::topics::{CLEAR_TOPIC, REFRESH_TOPIC, RESCAN_TOPIC};
+use super::topics::{clear_topic, refresh_topic, rescan_topic, subscriptions};
 use crate::visa::harvest::harvest_retained_device_prefixes;
 use crate::visa::publish::wipe_device;
 
@@ -25,12 +25,33 @@ pub(super) fn spawn(
     write_queue: WriteQueue,
 ) {
     std::thread::spawn(move || {
+        let (clear, refresh, rescan) = (clear_topic(), refresh_topic(), rescan_topic());
+        // A BROKER THAT IS AWAY IS WAITED OUT, NOT HAMMERED (RP-08). An `Err`
+        // used to be dropped and the next `iter()` turn reconnected at once —
+        // a hot loop for as long as the broker was down. `broker_backoff::step`
+        // sleeps the house backoff on an error and resets it on the next good
+        // event.
+        let mut backoff = apkaudio_contracts::broker_backoff::Backoff::new();
         for notification in mqtt_connection_sub.iter() {
-            if let Ok(rumqttc::Event::Incoming(rumqttc::Packet::Publish(publish))) = notification {
+            let Some(event) = apkaudio_contracts::broker_backoff::step(
+                "visa:write-daemon",
+                &mut backoff,
+                notification,
+                |e| matches!(e, rumqttc::ConnectionError::ConnectionRefused(_)),
+            ) else {
+                continue;
+            };
+            if let rumqttc::Event::Incoming(rumqttc::Packet::ConnAck(_)) = event {
+                for filter in subscriptions() {
+                    let _ = mqtt_client_sub.try_subscribe(filter, rumqttc::QoS::AtLeastOnce);
+                }
+                continue;
+            }
+            if let rumqttc::Event::Incoming(rumqttc::Packet::Publish(publish)) = event {
                 let topic = publish.topic.clone();
                 let payload = String::from_utf8_lossy(&publish.payload).trim().to_string();
 
-                if topic == CLEAR_TOPIC {
+                if topic == clear {
                     // Same retained-vs-live rule as rescan: a retained replay at
                     // boot must not wipe the registry.
                     if !publish.retain && is_truthy_trigger(&payload) {
@@ -61,7 +82,7 @@ pub(super) fn spawn(
                     continue;
                 }
 
-                if topic == REFRESH_TOPIC {
+                if topic == refresh {
                     // Live presses only, like Rescan and Clear. On its own
                     // thread: the hunt holds a port for up to a second, and
                     // this thread is the one that drains the client's queue.
@@ -74,7 +95,7 @@ pub(super) fn spawn(
                     continue;
                 }
 
-                if topic == RESCAN_TOPIC {
+                if topic == rescan {
                     // Retained messages are state, not commands: only a live
                     // press triggers (the browser's settle-retained publish
                     // and boot-time retained replay must not start scans).

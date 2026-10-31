@@ -1,7 +1,7 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
 //! What the scan says, on which topic, at which QoS: the live narration line
-//! (`SCAN_LOG_TOPIC`, droppable) and the retained scan state.
+//! (`scan_log_topic`, droppable) and the retained scan state.
 
 use super::publish::send_state;
 
@@ -16,7 +16,7 @@ use super::publish::send_state;
 /// should not be shown the tail of a scan that finished an hour ago as though it
 /// were happening now. The resulting device records ARE retained; the narration
 /// about producing them is not.
-pub(super) const SCAN_LOG_TOPIC: &str = "APK.audio/System/Protocols/visa/Scan/Log";
+pub(super) use apkaudio_visa::bus_topics::scan_log as scan_log_topic;
 
 /// Retained scan state: `scanning` | `idle`.
 ///
@@ -24,10 +24,10 @@ pub(super) const SCAN_LOG_TOPIC: &str = "APK.audio/System/Protocols/visa/Scan/Lo
 /// should know a scan is running. The Discovered-tab builder reads it and marks
 /// every row amber while a scan is in flight, so a stale table cannot be
 /// mistaken for a current one.
-pub(super) const SCAN_STATE_TOPIC: &str = "APK.audio/System/Protocols/visa/Scan/State";
+pub(super) use apkaudio_visa::bus_topics::scan_state as scan_state_topic;
 
 pub(crate) fn set_scan_state(client: &rumqttc::Client, state: &str) {
-    send_state(client, SCAN_STATE_TOPIC, true, state.as_bytes().to_vec());
+    send_state(client, scan_state_topic(), true, state.as_bytes().to_vec());
 }
 
 /// Print a scan line to the container log AND publish it to the bus.
@@ -75,7 +75,7 @@ pub(crate) fn scan_log(client: &rumqttc::Client, level: &str, message: impl AsRe
     // `publish` waited for room in the queue, so with the broker gone the
     // narration parked the scan's runtime worker (PLAN-3317.01 follow-up). The
     // line is already in the container log above.
-    let _ = client.try_publish(SCAN_LOG_TOPIC, rumqttc::QoS::AtMostOnce, false, payload.into_bytes());
+    let _ = client.try_publish(scan_log_topic(), rumqttc::QoS::AtMostOnce, false, payload.into_bytes());
 }
 
 #[cfg(test)]

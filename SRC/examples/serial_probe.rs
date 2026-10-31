@@ -79,7 +79,7 @@ fn main() {
 
     let mut published = 0;
     for row in &rows {
-        let prefix = row.topic_prefix.replace("APK.audio/System/Protocols/visa", &root);
+        let prefix = row.topic_prefix.replace(&apkaudio_visa::bus_topics::device_root(), &format!("{root}/Device"));
         for (key, value) in &row.fields {
             let _ = client.publish(
                 format!("{prefix}/{key}"),

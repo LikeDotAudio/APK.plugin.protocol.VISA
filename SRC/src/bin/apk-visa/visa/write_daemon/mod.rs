@@ -14,7 +14,6 @@ mod worker;
 
 use apkaudio_visa::settings::settings;
 
-use topics::{CLEAR_TOPIC, REFRESH_TOPIC, RESCAN_TOPIC};
 
 /// VISA Write daemon + rescan listener. Owns its own MQTT connection on a
 /// dedicated OS thread (rumqttc sync iter blocks). `topic_to_resource` is
@@ -66,10 +65,10 @@ pub(crate) fn spawn_visa_write_daemon(
     // and drops superseded non-query writes, so a timeout cannot tell "no
     // answer" from "never asked", and an id in the payload changes what those
     // two rules collapse.
-    let _ = mqtt_client_sub.subscribe("APK.audio/System/Protocols/visa/Device/+/+/+/Write", rumqttc::QoS::AtLeastOnce);
-    let _ = mqtt_client_sub.subscribe(RESCAN_TOPIC, rumqttc::QoS::AtLeastOnce);
-    let _ = mqtt_client_sub.subscribe(CLEAR_TOPIC, rumqttc::QoS::AtLeastOnce);
-    let _ = mqtt_client_sub.subscribe(REFRESH_TOPIC, rumqttc::QoS::AtLeastOnce);
+    //
+    // The four subscriptions (`topics::subscriptions`) are made by the router on
+    // every ConnAck, so a reconnect — paced by `broker_backoff` there — comes
+    // back subscribed.
 
     // The queue between the two threads: see `queue` for what it drops.
     let write_queue: queue::WriteQueue =

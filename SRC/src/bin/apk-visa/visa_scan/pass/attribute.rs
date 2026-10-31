@@ -72,7 +72,7 @@ impl Pass {
 
                 let dev_id = apkaudio_bench::dev_id::dev_id(&dev, &serial);
 
-                let topic_prefix = format!("APK.audio/System/Protocols/visa/Device/{}/{}/{}", device_type.replace(" ", "_"), model.replace(" ", "_"), dev_id);
+                let topic_prefix = apkaudio_visa::bus_topics::device_prefix(&device_type, &model, &dev_id);
                 self.scan_topic_to_resource.insert(topic_prefix.clone(), dev.clone());
 
                 let is_online = stamp_presence(&mut merged);

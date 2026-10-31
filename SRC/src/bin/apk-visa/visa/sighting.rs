@@ -8,7 +8,7 @@
 ///
 /// ONE builder for the scan and the heartbeat, so both report the SAME device
 /// id to the presence tracker: the heartbeat's re-verification is what keeps
-/// the tracker's clock (`PRESENCE_INACTIVE_AFTER`, the trust window) from
+/// the tracker's clock (config.ini `presence_inactive_after_s`, the trust window) from
 /// running out between scans.
 ///
 /// IDENTITY IS THE SERIAL WHEN THE SERIAL IS REAL, and the VISA resource

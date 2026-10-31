@@ -96,12 +96,7 @@ fn row_for(
     };
 
     let count = apkaudio_bench::dev_id::dev_id(&finding.resource, "");
-    let topic_prefix = format!(
-        "APK.audio/System/Protocols/visa/Device/{}/{}/{}",
-        device_type.replace(' ', "_"),
-        model.replace(' ', "_"),
-        count
-    );
+    let topic_prefix = crate::bus_topics::device_prefix(&device_type, &model, &count);
 
     let mut fields: Vec<(&'static str, String)> = vec![
         ("resource", finding.resource.clone()),

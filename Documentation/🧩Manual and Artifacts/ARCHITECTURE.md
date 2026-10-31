@@ -41,7 +41,8 @@ visa/heartbeat:    pacing → probe → verdict → sighting (presence)
 | `src/serial_hunter/` | serial port discovery, pinned settings, ladder, `*IDN?` over serial, cache |
 | `src/known_devices.rs` | the `knownDevices.json` knowledge base, baked in at build from the `apkaudio-known-devices` crate (INSTRUMENTS/_komand) |
 | `src/asset_tags.rs` | operator asset tags by USB serial / port path / tty / resource |
-| `src/settings.rs`, `config.ini` | every tunable |
+| `src/settings.rs`, `config.ini` | every tunable, the roster paths, and the presence keys the runner reads |
+| `src/bus_topics.rs` | every topic `apk-visa` names, built by the contract (`topics::{visa_device, protocols, protocols_scan_log, visa_write_wildcard}`) |
 | `src/self_test.rs` | the runner's self test |
 | `src/bin/apk-visa/` | the agent (scan, heartbeat, write daemon, triggers) |
 | `src/resource_manager.rs`, `error_check.rs`, `mqtt/`, `connect.rs`, … | the `python` feature only (oaRustCore's module); never in `apk-visa` |

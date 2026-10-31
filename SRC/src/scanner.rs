@@ -344,22 +344,9 @@ fn scrape_gateway(ip: &str) -> Option<Vec<String>> {
     Some(found)
 }
 
-// Inline comment: Logic for hunt_for_devices
-/// Where the bench roster may be, tried in order from the process's cwd; the
-/// first that parses wins. The roster is the ONE tracked
-/// `NODE.BareMetal/SRC/Core/Database/bench.json` (LOOSE-bench-json-two-copies)
-/// -- `Core/Database/bench.json` under the node's `SRC/` (or `/app` in the
-/// image). The monorepo-root entry named `NODE.BareMetal/Core/...` with no
-/// `SRC/` until LOOSE-visa-bench-path, so a run from the root never added a
-/// single roster candidate.
-pub(crate) const BENCH_ROSTER_CANDIDATES: [&str; 6] = [
-    "Core/Database/bench.json",
-    "PODS/POD.THICK/NODE.BareMetal/SRC/Core/Database/bench.json",
-    "../Core/Database/bench.json",
-    "../../Core/Database/bench.json",
-    "../../../Core/Database/bench.json",
-    "/usr/local/share/apkaudio/bench.json",
-];
+// Where the bench roster and the extra gateway lists may be is config.ini's
+// `bench_roster` / `gateway_lists` (RP-14), tried in order from the process's
+// cwd; the first that parses wins.
 
 pub fn hunt_for_devices() -> Vec<String> {
     let mut resources: Vec<String> = Vec::new();
@@ -395,12 +382,7 @@ pub fn hunt_for_devices() -> Vec<String> {
         }
     }
 
-    let gateway_paths = [
-        "assets/gateways.json",
-        "../assets/gateways.json",
-        "/usr/local/share/apkaudio/assets/gateways.json"
-    ];
-    for path in gateway_paths.iter() {
+    for path in &s.gateway_lists {
         if let Ok(content) = fs::read_to_string(path) {
             if let Ok(parsed) = serde_json::from_str::<Vec<String>>(&content) {
                 ips_to_scan.extend(parsed);
@@ -503,7 +485,7 @@ pub fn hunt_for_devices() -> Vec<String> {
         }
     }
 
-    for path in BENCH_ROSTER_CANDIDATES.iter() {
+    for path in &s.bench_roster {
         if let Ok(content) = fs::read_to_string(path) {
             if let Ok(v) = serde_json::from_str::<serde_json::Value>(&content) {
                 if let Some(devs) = v.get("devices").and_then(|d| d.as_array()) {
@@ -663,7 +645,7 @@ mod gateway_tests {
 
 #[cfg(test)]
 mod bench_roster_tests {
-    use super::BENCH_ROSTER_CANDIDATES;
+    use crate::settings::{Settings, CONFIG_INI};
     use std::path::PathBuf;
 
     /// From the monorepo root the root-relative candidate names a file that
@@ -675,7 +657,8 @@ mod bench_roster_tests {
         if !root.join("PODS/POD.THICK/NODE.BareMetal/SRC/Core").is_dir() {
             return;
         }
-        let rooted: Vec<_> = BENCH_ROSTER_CANDIDATES.iter()
+        let roster = Settings::from_ini(CONFIG_INI).expect("config.ini parses").bench_roster;
+        let rooted: Vec<_> = roster.iter()
             .filter(|p| p.starts_with("PODS/")).collect();
         assert!(!rooted.is_empty());
         for p in rooted {

@@ -57,7 +57,7 @@ pub(super) fn publish_unknown(
             .map(|(_, d)| d)
             .unwrap_or_default();
         let dev_id = apkaudio_bench::dev_id::dev_id(&resource, "");
-        let topic_prefix = format!("APK.audio/System/Protocols/visa/Device/Unknown/Unknown/{dev_id}");
+        let topic_prefix = apkaudio_visa::bus_topics::device_prefix("Unknown", "Unknown", &dev_id);
         scan_topic_to_resource.insert(topic_prefix.clone(), resource.clone());
         let now = apkaudio_bench::device_doc::now_secs();
         let mut pairs: Vec<(&str, String)> = [

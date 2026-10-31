@@ -24,7 +24,7 @@ pub(super) fn announce_no_scan(mqtt_client: &rumqttc::Client, scanning_flag: &st
 /// when the rescan channel has closed and the loop must end.
 pub(super) async fn next_pass(rescan_rx: &mut tokio::sync::mpsc::Receiver<()>) -> Option<bool> {
     let interval = visa_scan_interval_secs();
-    println!("⏸️  [VISA AGENT] Scan idle — auto-rescan in {}s or publish 1 to APK.audio/System/Protocols/visa/Device/Rescan.", interval);
+    println!("⏸️  [VISA AGENT] Scan idle — auto-rescan in {}s or publish 1 to {}.", interval, apkaudio_visa::bus_topics::rescan());
     // The wait ticks the runner too, every TICK_WHILE_IDLE: an interval longer
     // than the runner's stall window (120 s) is a slow scan, not a stalled one.
     let timer = tokio::time::sleep(std::time::Duration::from_secs(interval));
