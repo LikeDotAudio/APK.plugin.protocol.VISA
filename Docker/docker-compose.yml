@@ -35,6 +35,10 @@ services:
     # WHAT THIS IS, said by the container itself (PLAN-3409.01): DockTor reads
     # these with docker inspect, so its purpose and endpoint panes keep no list.
     labels:
+      # HOW THE DISCOVERY ENGINE RAISES IT (ROAD-3437 step 3A): its launch table
+      # is these two labels, equal to config.ini [visa] raise/serves (check.sh raise-labels).
+      audio.apk.raise: "compose"
+      audio.apk.serves: "visa"
       audio.apk.purpose: "Instrument discovery and SCPI over VXI-11, raw sockets, serial and USBTMC"
       audio.apk.purpose.what: "apk-visa on apk-plugin-runner: the scan, the heartbeat, the Write daemon and the Rescan / Clear / Refresh triggers; native VXI-11, raw SCPI sockets, the serial hunter and USBTMC through the kernel driver."
       audio.apk.purpose.why: "Bench instruments speak SCPI, not MQTT. Without it the instruments are not on the bus and a VISA Write topic has nothing to execute it."
