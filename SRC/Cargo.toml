@@ -9,7 +9,7 @@ crate-type = ["cdylib", "rlib"]
 [dependencies]
 # The bus credentials policy (which environment variables carry them), shared
 # with every other agent so that one broker password does not need 21 spellings.
-apkaudio-contracts = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v0.4" }
+apkaudio-contracts = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v0.5" }
 # The device document, declared sheets and trigger rule, shared with the
 # orchestrator's panel builder (PLAN-3316.01 step 6.6).
 apkaudio-bench = { git = "https://github.com/LikeDotAudio/APK.lib.BENCH", rev = "9b713556dca65276995c0bdaedf8f1c741cef774" }
@@ -23,7 +23,7 @@ futures = { version = "0.3", optional = true }
 # feature still names it, so the extension module is built exactly as before.
 tokio = { version = "1.35", features = ["full"] }
 # The runner every plugin container is built on: config, will, self test, api.
-apk-plugin-runner = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v0.4" }
+apk-plugin-runner = { git = "https://github.com/LikeDotAudio/APK.plugin.SDK", tag = "sdk-v0.5" }
 pyo3 = { version = "0.21.2", features = ["extension-module"], optional = true }
 mdns-sd = "0.20.0"
 regex = "1.12.4"
