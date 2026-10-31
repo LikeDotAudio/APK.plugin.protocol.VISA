@@ -24,6 +24,11 @@ cargo test -p apkaudio-visa                                        # library + a
 - Real instruments (GPIB gateway, 34401A meters, USBTMC scopes) are exercised only on the bench.
 - Image rebuild, submodule push and root bump (`.apk.scripts/deploy_all.py`) are run by hand.
 
+## Delivered 2026-10-31: portable file names (no `:` `|` or case twins)
+
+- The monorepo now checks out on Windows and macOS: no tracked name holds `<>:"|?*`, a trailing dot or space, a device name or a case-only twin. Colon folders became dot folders (the POD.x convention).
+- References to the renamed folders updated (`ORCHESTRATOR.hunter.VISA`). Docs/comments only, no behaviour change.
+
 ## Delivered from the 2026-10-30 audit
 
 - **One topic builder** — `src/bus_topics.rs` on `apkaudio_contracts::topics` (`visa_device`, `protocols`, `protocols_scan_log`, `visa_write_wildcard`, `sanitize_segment`), every call site routed through it — delivered by commit a5f1643 (LOOSE-sdk-plugin-visa, RP-07); the consumer test below now pins it too.
