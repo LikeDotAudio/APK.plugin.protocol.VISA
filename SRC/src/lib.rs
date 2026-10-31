@@ -1,5 +1,11 @@
 // Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
 // MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
+//! ONE lint is allowed crate-wide, only with the `python` feature, and it is
+//! not this crate's code: under edition 2024 `unsafe_op_in_unsafe_fn` fires
+//! inside pyo3 0.21's `#[pymethods]`/`#[pyfunction]` expansion (E0133 in
+//! connect, proxy, error_check, resource_manager, ...). Same rule as LIB.SNMP,
+//! AES70, OSC; drop it with the workspace-wide pyo3 upgrade.
+#![cfg_attr(feature = "python", allow(unsafe_op_in_unsafe_fn))]
 #[cfg(feature = "python")]
 use pyo3::prelude::*;
 
