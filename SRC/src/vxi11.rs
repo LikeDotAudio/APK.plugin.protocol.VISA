@@ -92,10 +92,10 @@ pub mod error_code {
 // ── process stop ───────────────────────────────────────────────────────────
 //
 // What SIGTERM to the Python child used to be for. The process is asked to
-// stop (`request_stop`, from `apk-visa`'s signal handler); every exchange in
-// flight notices within `stop_poll`, abandons its current call and goes to
-// DESTROY_LINK; the handler waits for `in_flight()` to reach zero before the
-// exit. A new exchange refuses to start once stopping.
+// stop (`request_stop`, from `apk-visa`'s `close_links`, the runner's stop
+// drain); every exchange in flight notices within `stop_poll`, abandons its
+// current call and goes to DESTROY_LINK; the drain waits for `in_flight()`
+// to reach zero before the exit. A new exchange refuses to start once stopping.
 
 static STOPPING: AtomicBool = AtomicBool::new(false);
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);

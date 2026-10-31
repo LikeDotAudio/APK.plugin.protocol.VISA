@@ -26,10 +26,12 @@
 //! probe is an exit and a restart, not a process that sits there "alive".
 //! A pass measured 55–69 s over 3 003 passes (2026-10-30), so 120 s is margin.
 //!
-//! SIGTERM (a `docker stop`) CLOSES LINKS BEFORE IT EXITS. It used to be what
+//! A STOP (a `docker stop`) CLOSES LINKS BEFORE IT EXITS. It used to be what
 //! the agent sent a Python probe so the script's `finally` destroyed its link;
-//! now it is sent to the agent, and the same promise is kept here — see
-//! `stop_on_sigterm`.
+//! now the same promise is kept by `close_links`, a drain registered with the
+//! runner's `at_stop` (PLAN-3428.01, RP-01). The runner owns SIGTERM, runs the
+//! drain, and exits 143 like every plugin — this agent used to catch the
+//! signal itself and exit 0.
 //!
 //! Environment:
 //!   APK_INSTRUMENTS_DIR    the instrument library (declared sheets + KOMAND
@@ -96,6 +98,7 @@ fn run_visa_agent(mqtt_host: &str, mqtt_port: u16) {
     // Read now, not on the first probe: a config.ini missing a key stops the
     // agent at boot, naming the key, rather than mid-scan.
     let _ = apkaudio_visa::settings::settings();
+    apk_plugin_runner::at_stop("visa:close_links", close_links);
     runtime.block_on(async move {
         // THE SCAN TASK IS WATCHED, not just started. It used to be spawned and
         // forgotten while this blocked on SIGTERM, so a scan task that returned
@@ -105,43 +108,34 @@ fn run_visa_agent(mqtt_host: &str, mqtt_port: u16) {
         // (exit 70), a panic is re-raised into the runner's "agent panicked"
         // (exit 101), and the container restarts.
         let scan = visa_scan::spawn(library, mqtt_host.to_string(), mqtt_port, no_scan());
-        tokio::select! {
-            ended = scan => match ended {
-                Ok(()) => eprintln!("🛑 [VISA] the scan task ended — the agent is done"),
-                Err(why) if why.is_panic() => std::panic::resume_unwind(why.into_panic()),
-                Err(why) => eprintln!("🛑 [VISA] the scan task was cancelled: {why}"),
-            },
-            () = stop_on_sigterm() => {}
+        match scan.await {
+            Ok(()) => eprintln!("🛑 [VISA] the scan task ended — the agent is done"),
+            Err(why) if why.is_panic() => std::panic::resume_unwind(why.into_panic()),
+            Err(why) => eprintln!("🛑 [VISA] the scan task was cancelled: {why}"),
         }
     });
 }
 
-/// Wait for SIGTERM, then let every open link be destroyed before exiting.
+/// On a stop, let every open link be destroyed before the runner exits.
 ///
 /// A VXI-11 link abandoned mid-exchange stays OPEN on an E5810 for its 7200 s
 /// keepalive, and a handful jam the gateway's bus. So a stop is not an exit:
 /// new exchanges are refused, the ones in flight notice within `stop_poll_ms`
-/// and go straight to DESTROY_LINK, and the process leaves when none are left
-/// or `shutdown_grace_ms` has passed. Without a handler, the process (PID 1 in
-/// its container) would ignore SIGTERM until Docker's SIGKILL.
-async fn stop_on_sigterm() {
-    let Ok(mut term) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) else {
-        eprintln!("⚠️  [VISA] no SIGTERM handler — a stop will not wait for links to close");
-        return std::future::pending::<()>().await;
-    };
-    term.recv().await;
+/// and go straight to DESTROY_LINK, and this returns when none are left or
+/// `shutdown_grace_ms` has passed. The runner calls it on SIGTERM/SIGINT
+/// (its `at_stop`), on a thread of its own, and exits 143 after it.
+fn close_links() {
     apkaudio_visa::vxi11::request_stop();
     let grace = apkaudio_visa::settings::settings().shutdown_grace;
     let poll = apkaudio_visa::settings::settings().stop_poll;
-    let until = tokio::time::Instant::now() + grace;
-    while apkaudio_visa::vxi11::in_flight() > 0 && tokio::time::Instant::now() < until {
-        tokio::time::sleep(poll).await;
+    let until = std::time::Instant::now() + grace;
+    while apkaudio_visa::vxi11::in_flight() > 0 && std::time::Instant::now() < until {
+        std::thread::sleep(poll);
     }
     let left = apkaudio_visa::vxi11::in_flight();
     if left > 0 {
-        eprintln!("🛑 [VISA] SIGTERM: {left} exchange(s) still open after {grace:?} — exiting anyway");
+        eprintln!("🛑 [VISA] stop: {left} exchange(s) still open after {grace:?} — exiting anyway");
     } else {
-        println!("🛑 [VISA] SIGTERM: every link closed — exiting");
+        println!("🛑 [VISA] stop: every link closed — exiting");
     }
-    std::process::exit(0);
 }

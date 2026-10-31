@@ -76,7 +76,7 @@ pub struct Settings {
     pub mqtt_max_packet_bytes: usize,
     /// Settle time after a USB port reset.
     pub usb_reset_settle: Duration,
-    /// On SIGTERM, how long in-flight links get to be destroyed.
+    /// On a stop (the runner's `at_stop` drain), how long in-flight links get to be destroyed.
     pub shutdown_grace: Duration,
 
     // ── LAN/GPIB gateway web page ──────────────────────────────────────
