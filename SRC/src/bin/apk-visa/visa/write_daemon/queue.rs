@@ -32,7 +32,8 @@ pub(super) fn enqueue(
     payload: String,
 ) {
     let before = q.len();
-    if payload.contains('?') {
+    let asks = |p: &str| apkaudio_visa::settings::settings().wants_reply(p);
+    if asks(&payload) {
         // An IDENTICAL query still pending would return an
         // identical answer to the same uncorrelated /Read
         // topic, so running it twice buys nothing and costs
@@ -47,7 +48,7 @@ pub(super) fn enqueue(
         // A superseded set: an intermediate point of a drag
         // that has already moved on is not a value anyone
         // wants the instrument to stop at.
-        q.retain(|(t, _, p)| t != topic_prefix || p.contains('?'));
+        q.retain(|(t, _, p)| t != topic_prefix || asks(p));
     }
     let dropped = before - q.len();
     if dropped > 0 {

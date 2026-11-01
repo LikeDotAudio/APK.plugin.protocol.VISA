@@ -93,12 +93,13 @@ pub(super) fn spawn(
                 }
             };
             failures.remove(&resource_name);
-            if payload.contains('?') {
-                // A definite-length block (trailing terminator allowed) whose
-                // payload is NOT text: a picture, BYTE/WORD waveform data.
-                // A block of ASCII numbers stays a text reply — readable, and
-                // lossless through `decode_reply` because it is all printable ASCII.
-                let whole = apkaudio_visa::instrument::block_len(&raw)
+            if settings().wants_reply(&payload) {
+                // A definite-length block or a HOYI frame (trailing terminator
+                // allowed) whose payload is NOT text: a picture, BYTE/WORD
+                // waveform data, an N9340B debug trace. A block of ASCII
+                // numbers stays a text reply — readable, and lossless through
+                // `decode_reply` because it is all printable ASCII.
+                let whole = apkaudio_visa::instrument::frame_len(&raw)
                     .filter(|n| *n <= raw.len() && raw[*n..].iter().all(u8::is_ascii_whitespace));
                 let raw = match whole { Some(n) => raw[..n].to_vec(), None => raw };
                 let block = whole.is_some()

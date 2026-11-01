@@ -64,6 +64,9 @@ pub struct Settings {
     pub bulk_timeout: Duration,
     /// Substrings (upper case) that make a command a bulk transfer.
     pub bulk_keywords: Vec<String>,
+    /// Headers (upper case, no leading `:`) that answer although they carry no
+    /// `?` — see [`Settings::wants_reply`].
+    pub reply_without_query: Vec<String>,
     /// A write's whole deadline is its reply timeout plus this.
     pub write_deadline_slack: Duration,
     /// The whole budget of one `*IDN?` probe, link teardown excepted.
@@ -170,6 +173,10 @@ impl Settings {
             write_timeout: r.ms("timeout_ms")?,
             bulk_timeout: r.ms("bulk_timeout_ms")?,
             bulk_keywords: r.list("bulk_keywords")?.into_iter().map(|k| k.to_ascii_uppercase()).collect(),
+            reply_without_query: r.list("reply_without_query")?
+                .into_iter()
+                .map(|h| h.trim_start_matches(':').to_ascii_uppercase())
+                .collect(),
             write_deadline_slack: r.ms("write_deadline_slack_ms")?,
             probe_deadline: r.ms("probe_deadline_ms")?,
             probe_io_timeout: r.ms("probe_io_timeout_ms")?,
@@ -213,6 +220,22 @@ impl Settings {
     pub fn is_bulk(&self, command: &str) -> bool {
         let upper = command.to_ascii_uppercase();
         self.bulk_keywords.iter().any(|k| !k.is_empty() && upper.contains(k.as_str()))
+    }
+
+    /// Is `command` a question — is a reply read after it is sent?
+    ///
+    /// A `?` anywhere makes it one, as it always has. So does a header in
+    /// `reply_without_query`: a debug nab such as the N9340B's
+    /// `:DEBug:REMote TRACe1` asks nothing in SCPI's grammar and still answers
+    /// with a binary frame. Sent as a set, nobody read that frame and it sat in
+    /// the link to be taken as the answer to the NEXT question.
+    pub fn wants_reply(&self, command: &str) -> bool {
+        if command.contains('?') {
+            return true;
+        }
+        let header = command.trim().split_whitespace().next().unwrap_or("");
+        let header = header.trim_start_matches(':').to_ascii_uppercase();
+        !header.is_empty() && self.reply_without_query.iter().any(|h| *h == header)
     }
 
     /// The reply timeout a write of `command` gets.
@@ -342,6 +365,23 @@ mod tests {
         assert!(err.contains("is missing"), "{err}");
         let err = Settings::from_layers(CONFIG_INI, "[visa]\nbulk_timeout_ms = soon\n").unwrap_err();
         assert!(err.contains("bulk_timeout_ms"), "{err}");
+    }
+
+    #[test]
+    fn a_debug_nab_is_a_question_without_a_question_mark() {
+        let s = Settings::from_ini(CONFIG_INI).unwrap();
+        assert!(s.wants_reply("*IDN?"));
+        assert!(s.wants_reply(":DEBug:REMote TRACe1"));
+        assert!(s.wants_reply("DEB:REM STATE"));
+        assert!(s.wants_reply(":debug:remote:cfile:readfile STATE01.STA"));
+        assert!(s.wants_reply(":DEBug:REMote:CFILe:ReadFILe:Next"));
+        // Writes whose status is a separate `?` query stay sets.
+        assert!(!s.wants_reply(":DEBug:REMote:CFILe:DelFile X.STA"));
+        assert!(!s.wants_reply(":DEBug:REMote:CFILe:WriteFile X.STA"));
+        assert!(!s.wants_reply(":FREQuency:CENTer 1E9"));
+        // An empty list leaves only the '?' rule.
+        let none = Settings::from_layers(CONFIG_INI, "[visa]\nreply_without_query =\n").unwrap();
+        assert!(!none.wants_reply(":DEBug:REMote TRACe1"));
     }
 
     #[test]

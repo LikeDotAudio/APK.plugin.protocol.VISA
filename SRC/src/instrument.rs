@@ -234,7 +234,7 @@ pub fn write_bytes(resource: &str, command: &str, s: &Settings) -> Result<Vec<u8
 /// [`write_bytes`] with the reply timeout given rather than looked up — the
 /// error-queue drain asks with a short one of its own.
 pub fn write_bytes_within(resource: &str, command: &str, io_timeout: Duration, s: &Settings) -> Result<Vec<u8>, String> {
-    let want_reply = command.contains('?');
+    let want_reply = s.wants_reply(command);
     let deadline = Instant::now() + io_timeout + s.write_deadline_slack;
     match parse_resource(resource) {
         Resource::Vxi11 { host, device, explicit_device } => {
@@ -285,15 +285,53 @@ pub fn socket_exchange(
     socket_exchange_bytes(host, port, command, want_reply, io_timeout, deadline, s).map(|raw| vxi11::decode_reply(&raw))
 }
 
-/// A reply read to its end is whole: a definite-length block when all of its
-/// declared bytes are in (its payload may hold any byte, `\n` included), and
-/// anything else at its first newline. `#0` is the indefinite-length block,
-/// which ends at a newline like text.
+/// A reply read to its end is whole: a definite-length block or a HOYI frame
+/// when all of its declared bytes are in (its payload may hold any byte, `\n`
+/// included), and anything else at its first newline. `#0` is the
+/// indefinite-length block, which ends at a newline like text.
 pub fn reply_complete(buf: &[u8]) -> bool {
-    match block_len(buf) {
+    match frame_len(buf) {
         Some(total) => buf.len() >= total,
         None => buf.contains(&b'\n'),
     }
+}
+
+/// The whole length of the self-delimiting binary reply `buf` starts — an
+/// IEEE 488.2 definite-length block or a HOYI frame — `usize::MAX` while its
+/// header is still arriving, `None` when it is neither.
+pub fn frame_len(buf: &[u8]) -> Option<usize> {
+    block_len(buf).or_else(|| hoyi_len(buf))
+}
+
+/// The N9340B debug channel's frame (`:DEBug:REMote …`, undocumented; read out
+/// of the vendor PC software, `SCPI.DefSCPI` / `FILESCPI`). Wire constants:
+///
+/// ```text
+///  0..4   b"HOYI"          magic
+///  4      function code    1 STATE · 2 PTRACe · 3 TRACe<n> · 5 markers
+///  5      status code      '0' (48) is success on the file commands
+///  6..8   data length      u16 LE — the bytes from offset 29 on
+///  8      frame state      0/2 more to come (send NEXT) · 1/3 last
+///  9..13  frame counter    u32 LE
+///  29..   data
+///  last   b"\n"
+/// ```
+///
+/// So the whole frame is `29 + length + 1` bytes — a trace is 29 + 6464 + 1 =
+/// 6494 (10 bytes of trace header, then 461 × {f64 Hz, f32 amplitude, u16 y}).
+/// The `\n` cannot end it: the data is binary and holds 0x0A freely.
+pub fn hoyi_len(buf: &[u8]) -> Option<usize> {
+    const MAGIC: &[u8; 4] = b"HOYI";
+    const LEN_AT: usize = 6;
+    const DATA_AT: usize = 29;
+    if buf.len() < MAGIC.len() {
+        return MAGIC.starts_with(buf).then_some(usize::MAX).filter(|_| !buf.is_empty());
+    }
+    if &buf[..MAGIC.len()] != MAGIC {
+        return None;
+    }
+    let Some(len) = buf.get(LEN_AT..LEN_AT + 2) else { return Some(usize::MAX) };
+    Some(DATA_AT + u16::from_le_bytes([len[0], len[1]]) as usize + 1)
 }
 
 /// The whole length (header included) of the definite-length block `buf`
@@ -313,10 +351,10 @@ pub fn block_len(buf: &[u8]) -> Option<usize> {
     Some(2 + digits + len)
 }
 
-/// The reply, cut to what it is: a block to its declared end, text to its
-/// first line.
+/// The reply, cut to what it is: a block or frame to its declared end, text to
+/// its first line.
 pub fn reply_bytes(mut buf: Vec<u8>) -> Vec<u8> {
-    match block_len(&buf) {
+    match frame_len(&buf) {
         Some(total) if total <= buf.len() => { buf.truncate(total); buf }
         _ => buf.split(|b| *b == b'\n').next().unwrap_or_default().to_vec(),
     }

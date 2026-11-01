@@ -60,6 +60,9 @@ fn sniff_format(payload: &[u8]) -> &'static str {
         [b'I', b'I', 42, 0, ..] | [b'M', b'M', 0, 42, ..] => "tiff",
         [0xFF, 0xD8, ..] => "jpeg",
         [b'G', b'I', b'F', ..] => "gif",
+        // The N9340B debug channel's frame (instrument::hoyi_len), whole —
+        // its header (function code, frame state, counter) is the meaning.
+        [b'H', b'O', b'Y', b'I', ..] => "hoyi",
         _ => "binary",
     }
 }
@@ -104,5 +107,33 @@ mod tests {
         assert!(reply_complete(b"+1.0E+00\n"));
         assert_eq!(payload_len(b"#15hello"), 5);
         assert_eq!(sniff_format(b"BM\x00"), "bmp");
+    }
+
+    #[test]
+    fn a_hoyi_frame_is_whole_at_its_declared_length_not_its_first_newline() {
+        use apkaudio_visa::instrument::{frame_len, hoyi_len, reply_bytes, reply_complete};
+        // An N9340B :DEBug:REMote TRACe1 frame: 10 bytes of trace header and
+        // 461 x 14-byte points, all of it free to hold 0x0A.
+        let data = 10 + 461 * 14;
+        let mut frame = b"HOYI".to_vec();
+        frame.extend([3, b'0']);
+        frame.extend((data as u16).to_le_bytes());
+        frame.extend([1, 7, 0, 0, 0]);
+        frame.resize(29, 0);
+        frame.extend(std::iter::repeat(b'\n').take(data));
+        frame.push(b'\n');
+        assert_eq!(frame.len(), 6494);
+        assert_eq!(hoyi_len(&frame), Some(6494));
+        assert_eq!(frame_len(&frame), Some(6494));
+        assert!(!reply_complete(&frame[..6000]));      // the newlines inside are data
+        assert!(reply_complete(&frame));
+        let mut trailing = frame.clone();
+        trailing.extend(b"junk\n");
+        assert_eq!(reply_bytes(trailing), frame);
+        assert!(!reply_complete(b"HOY"));               // magic still arriving
+        assert!(!reply_complete(b"HOYI\x03\x30"));      // length still arriving
+        assert_eq!(hoyi_len(b"HELLO\n"), None);         // text is text
+        assert!(reply_complete(b"HELLO\n"));
+        assert_eq!(sniff_format(&frame), "hoyi");
     }
 }
