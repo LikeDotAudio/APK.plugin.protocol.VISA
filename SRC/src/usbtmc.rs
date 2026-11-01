@@ -218,6 +218,9 @@ fn read_reply(dev: &mut fs::File, path: &str, io_timeout: Duration) -> Result<Ve
             Err(e) => return Err(format!("{path}: {e}")),
         }
     }
+    // TRAFFIC, counted for the loopback telemetry (ROAD-3478): one whole
+    // reply the instrument sent back over USBTMC.
+    apk_plugin_runner::loopback::packet_received();
     Ok(crate::instrument::reply_bytes(reply))
 }
 

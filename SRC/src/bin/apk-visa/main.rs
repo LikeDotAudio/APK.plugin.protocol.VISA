@@ -50,6 +50,9 @@ const CONFIG_INI: &str = include_str!("../../../config.ini");
 fn main() {
     // This crate's own name and version into `incoming/api` (PLAN-3407.01).
     apk_plugin_runner::stamp!();
+    // The compiled-in agent.toml (ROAD-3478): loopback telemetry on
+    // 127.0.0.1:8222 — `running` until an instrument replies, `serving` after.
+    apk_plugin_runner::__declare_manifest!("agent.toml");
     apk_plugin_runner::serve(
         apk_plugin_runner::Plugin {
             token: "visa",
@@ -90,6 +93,7 @@ fn run_visa_agent(mqtt_host: &str, mqtt_port: u16) {
         Ok(runtime) => runtime,
         Err(why) => {
             eprintln!("🛑 [VISA] no async runtime: {why}");
+            apk_plugin_runner::loopback::fatal(format!("no async runtime: {why}"));
             return;
         }
     };
@@ -109,9 +113,15 @@ fn run_visa_agent(mqtt_host: &str, mqtt_port: u16) {
         // (exit 101), and the container restarts.
         let scan = visa_scan::spawn(library, mqtt_host.to_string(), mqtt_port, no_scan());
         match scan.await {
-            Ok(()) => eprintln!("🛑 [VISA] the scan task ended — the agent is done"),
+            Ok(()) => {
+                eprintln!("🛑 [VISA] the scan task ended — the agent is done");
+                apk_plugin_runner::loopback::fatal("the scan task ended");
+            }
             Err(why) if why.is_panic() => std::panic::resume_unwind(why.into_panic()),
-            Err(why) => eprintln!("🛑 [VISA] the scan task was cancelled: {why}"),
+            Err(why) => {
+                eprintln!("🛑 [VISA] the scan task was cancelled: {why}");
+                apk_plugin_runner::loopback::fatal(format!("the scan task was cancelled: {why}"));
+            }
         }
     });
 }
@@ -137,5 +147,20 @@ fn close_links() {
         eprintln!("🛑 [VISA] stop: {left} exchange(s) still open after {grace:?} — exiting anyway");
     } else {
         println!("🛑 [VISA] stop: every link closed — exiting");
+    }
+}
+
+#[cfg(test)]
+mod manifest_tests {
+    /// The manifest the binary compiles in parses, declares the loopback port
+    /// and lists every key of config.ini's [visa] as read (ROAD-3478).
+    #[test]
+    fn the_compiled_in_manifest_parses_and_reads_every_config_key() {
+        let manifest = apkaudio_contracts::embedded_manifest!().expect("agent.toml parses");
+        assert_eq!(manifest.name, "visa");
+        assert_eq!(manifest.telemetry_port, 8222);
+        let config = apk_plugin_runner::ini_to_json(include_str!("../../../config.ini"));
+        let keys: Vec<&str> = config["visa"].as_object().unwrap().keys().map(String::as_str).collect();
+        assert_eq!(manifest.unread_config_keys(keys), Some(0), "a [visa] key nothing reads");
     }
 }

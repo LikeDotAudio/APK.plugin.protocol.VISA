@@ -1,0 +1,93 @@
+# Part of the APK.audio project — http://APK.audio — made by Anthony Kuzub
+# MIT Licence. Free, for everyone, for ever. Full text in LICENSE at the root.
+#
+# WHAT THIS AGENT IS, compiled into apk-visa by
+# `apk_plugin_runner::__declare_manifest!("agent.toml")` in
+# src/bin/apk-visa/main.rs, before `serve` (apkaudio_contracts::embedded_manifest!,
+# ROAD-3472 / ROAD-3478). Not read at run time: the image carries the binary,
+# not this file.
+
+[agent]
+name = "visa"
+kind = "protocol"
+title = "VISA / SCPI instrument agent"
+status = "live"
+summary = "Finds bench instruments over VXI-11, raw SCPI sockets, USBTMC and serial, identifies them by *IDN?, keeps a heartbeat on each, and runs the Write daemon: SCPI in on the bus, the instrument's reply out."
+
+[telemetry]
+# GET /status and GET /telemetry on 127.0.0.1:8222 (host networking, so this
+# is the node's loopback and NODE.BareMetal's supervisor reads it). A PACKET is
+# one SCPI reply an instrument sent back: a VXI-11 DEVICE_READ that completed
+# (src/vxi11.rs::Channel::device_read), a USBTMC reply read whole
+# (src/usbtmc.rs::read_reply), or a legible *IDN? answer on a serial line
+# (src/serial_hunter/rung.rs::try_rung). NOT YET COUNTED: replies over raw
+# SCPI sockets and the Write daemon's serial exchanges — their read loops are
+# src/instrument.rs::socket_exchange_bytes and ::serial_exchange, which were
+# mid-edit by another session when this was written. A bench reached only
+# that way reads `running` until those two count too. Timeouts, refusals,
+# mDNS answers and sweep connects are not counted.
+# APK_TELEMETRY_PORT moves it; 0 turns it off.
+port = 8222
+
+[config]
+# Every key of config.ini's [visa] that code reads: raise and presence_* by
+# apk-plugin-runner (module_raise, presence::settings_from_config); every
+# other key by src/settings.rs Settings::from_ini, which requires each one.
+# reply_without_query is read there by the Write daemon's reply-without-'?'
+# work landing beside this (Settings::wants_reply); listed so the measured
+# count is right with that work in or out. A key added there and not here is
+# counted in `unread_config_keys`.
+reads = [
+    "raise",
+    "connect_timeout_ms",
+    "gateway_margin_ms",
+    "link_lock_timeout_cap_ms",
+    "destroy_timeout_ms",
+    "stop_poll_ms",
+    "read_request_bytes",
+    "portmapper_port",
+    "portmapper_timeout_ms",
+    "vxi11_fallback_port",
+    "timeout_ms",
+    "bulk_timeout_ms",
+    "bulk_keywords",
+    "reply_without_query",
+    "write_deadline_slack_ms",
+    "probe_deadline_ms",
+    "probe_io_timeout_ms",
+    "shutdown_grace_ms",
+    "harvest_ceiling_ms",
+    "mqtt_max_packet_bytes",
+    "usb_reset_settle_ms",
+    "gateway_http_port",
+    "gateway_http_connect_timeout_ms",
+    "gateway_find_page",
+    "gateway_find_timeout_ms",
+    "gateway_find_tries",
+    "gateway_expire_page",
+    "gateway_expire_timeout_ms",
+    "sweep_in_flight",
+    "sweep_connect_timeout_ms",
+    "sweep_portmapper_timeout_ms",
+    "socket_ports",
+    "socket_fallback_ports",
+    "sweep_subnets",
+    "route_probe",
+    "candidates",
+    "instruments_dir",
+    "bench_roster",
+    "gateway_lists",
+    "known_devices",
+    "presence_protocols",
+    "presence_inactive_after_s",
+    "mdns_service_types",
+    "mdns_window_ms",
+    "mdns_poll_ms",
+    "mdns_probe_timeout_ms",
+    "error_query",
+    "error_drain_max",
+    "error_query_timeout_ms",
+    "failures_before_clear",
+    "clear_command",
+    "asset_tags",
+]

@@ -572,6 +572,9 @@ impl Channel {
             let reason = r.u32()?;
             out.extend_from_slice(r.opaque()?);
             if reason & (REASON_END | REASON_CHR) != 0 {
+                // TRAFFIC, counted for the loopback telemetry (ROAD-3478):
+                // one whole reply the instrument sent back.
+                apk_plugin_runner::loopback::packet_received();
                 return Ok(out);
             }
             // STILL ARRIVING IS NOT LATE. A screen dump or a long trace comes

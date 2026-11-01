@@ -75,7 +75,7 @@ pub(crate) fn scan_log(client: &rumqttc::Client, level: &str, message: impl AsRe
     // `publish` waited for room in the queue, so with the broker gone the
     // narration parked the scan's runtime worker (PLAN-3317.01 follow-up). The
     // line is already in the container log above.
-    let _ = client.try_publish(scan_log_topic(), rumqttc::QoS::AtMostOnce, false, payload.into_bytes());
+    apk_plugin_runner::loopback::published(client.try_publish(scan_log_topic(), rumqttc::QoS::AtMostOnce, false, payload.into_bytes()).is_ok());
 }
 
 #[cfg(test)]

@@ -87,7 +87,7 @@ pub(crate) fn harvest_retained_documents(
         if let Ok(rumqttc::Event::Incoming(rumqttc::Packet::SubAck(_))) = notification {
             subacks += 1;
             if subacks == 2 {
-                let _ = client.publish(marker.as_str(), rumqttc::QoS::AtLeastOnce, false, "1");
+                apk_plugin_runner::loopback::published(client.publish(marker.as_str(), rumqttc::QoS::AtLeastOnce, false, "1").is_ok());
             }
             continue;
         }

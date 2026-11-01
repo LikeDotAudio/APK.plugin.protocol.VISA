@@ -59,6 +59,9 @@ pub(super) fn try_rung(path: &str, settings: LineSettings, pinned: bool) -> Resu
     // yields a legible identity — starting with the reply already in hand,
     // because SCPI instruments answer the phase-one query correctly.
     if let Some(idn) = legible(&first) {
+        // TRAFFIC, counted for the loopback telemetry (ROAD-3478): a legible
+        // *IDN? answer off the serial line. Noise at the wrong baud is not.
+        apk_plugin_runner::loopback::packet_received();
         return Ok(Some(idn));
     }
     if pinned {
@@ -73,6 +76,7 @@ pub(super) fn try_rung(path: &str, settings: LineSettings, pinned: bool) -> Resu
         }
         let _ = port.flush();
         if let Some(idn) = legible(&read_until_quiet(&mut *port)) {
+            apk_plugin_runner::loopback::packet_received();
             return Ok(Some(idn));
         }
     }
