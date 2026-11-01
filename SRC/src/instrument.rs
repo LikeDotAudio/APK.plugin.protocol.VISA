@@ -411,6 +411,8 @@ fn socket_exchange_bytes(
             Err(e) => return Err(e.to_string()),
         }
     }
+    // An answered exchange is the evidence this agent is serving (ROAD-3478).
+    apk_plugin_runner::loopback::packet_received();
     Ok(reply_bytes(reply))
 }
 
@@ -451,6 +453,8 @@ fn serial_exchange(path: &str, command: &str, want_reply: bool, io_timeout: Dura
             Err(e) => return Err(format!("{path}: {e}")),
         }
     }
+    // An answered exchange is the evidence this agent is serving (ROAD-3478).
+    apk_plugin_runner::loopback::packet_received();
     Ok(reply_bytes(reply))
 }
 

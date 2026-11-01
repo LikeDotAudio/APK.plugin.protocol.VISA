@@ -115,11 +115,12 @@ pub(super) fn spawn(
                 // screen image is an answer to one question, and a retained
                 // copy would be replayed to every subscriber that ever joins.
                 let read_topic = format!("{}/Read", topic_prefix);
-                let _ = if block {
+                // A refused publish is counted, not discarded (ROAD-3478).
+                apk_plugin_runner::loopback::published(if block {
                     mqtt_client_worker.publish(read_topic, rumqttc::QoS::AtLeastOnce, false, raw.clone())
                 } else {
                     mqtt_client_worker.publish(read_topic, rumqttc::QoS::AtLeastOnce, true, out_str.as_bytes())
-                };
+                }.is_ok());
 
                 // Say WHICH QUESTION this answers.
                 //
@@ -135,7 +136,8 @@ pub(super) fn spawn(
                 publish_reply(&mqtt_client_worker, &topic_prefix, &resource_name, &payload,
                               Ok(if block { Answer::Block(&raw) } else { Answer::Text(&out_str) }));
                 let write_topic = format!("{}/Write", topic_prefix);
-                let _ = mqtt_client_worker.publish(write_topic, rumqttc::QoS::AtLeastOnce, true, "");
+                apk_plugin_runner::loopback::published(
+                    mqtt_client_worker.publish(write_topic, rumqttc::QoS::AtLeastOnce, true, "").is_ok());
             } else {
                 publish_reply(&mqtt_client_worker, &topic_prefix, &resource_name, &payload, Ok(Answer::Done));
             }
