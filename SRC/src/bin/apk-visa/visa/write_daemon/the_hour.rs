@@ -35,6 +35,45 @@ type Map = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, Str
 
 static CYCLE: AtomicBool = AtomicBool::new(false);
 
+/// Writes that arrived after the hold lifted but while the cycle was still
+/// re-opening links (`self_test` begins on the hour whether or not every
+/// `*IDN?` is back). Queued when the cycle ends, in arrival order, so a
+/// `*TST?` never shares a link with a reconnect probe — the 2026-11-05
+/// rehearsal showed what that does: "-440, Query UNTERMINATED".
+static DEFERRED: std::sync::Mutex<Vec<(String, String, String)>> = std::sync::Mutex::new(Vec::new());
+
+/// Is a cycle running? The router then hands writes to [`defer`].
+pub(super) fn cycling() -> bool {
+    CYCLE.load(Ordering::SeqCst)
+}
+
+/// Hold one write until the cycle ends. Returns false (caller queues it) when
+/// the cycle ended in between.
+pub(super) fn defer(prefix: &str, resource: &str, payload: &str) -> bool {
+    let mut d = DEFERRED.lock().unwrap();
+    if !cycling() {
+        return false;
+    }
+    d.push((prefix.to_string(), resource.to_string(), payload.to_string()));
+    true
+}
+
+fn release(queue: &WriteQueue) -> usize {
+    let mut d = DEFERRED.lock().unwrap();
+    CYCLE.store(false, Ordering::SeqCst);
+    let jobs = std::mem::take(&mut *d);
+    let n = jobs.len();
+    if n > 0 {
+        let (lock, cvar) = &**queue;
+        let mut q = lock.lock().unwrap();
+        for (prefix, resource, payload) in jobs {
+            super::queue::enqueue(&mut q, &prefix, resource, payload);
+        }
+        cvar.notify_all();
+    }
+    n
+}
+
 /// The phase in force changed to `phase`. Starts the cycle on `boom` (or on
 /// `reconnecting`, for a plugin that came up after the boom).
 pub(super) fn on_phase(client: &rumqttc::Client, map: &Map, queue: &WriteQueue, phase: Phase) {
@@ -48,7 +87,10 @@ pub(super) fn on_phase(client: &rumqttc::Client, map: &Map, queue: &WriteQueue, 
     let (client, map, queue) = (client.clone(), map.clone(), queue.clone());
     std::thread::spawn(move || {
         cycle(&client, &map, &queue);
-        CYCLE.store(false, Ordering::SeqCst);
+        let n = release(&queue);
+        if n > 0 {
+            println!("   🕐 [VISA HOUR] cycle done — {n} write(s) held for it are queued now");
+        }
     });
 }
 

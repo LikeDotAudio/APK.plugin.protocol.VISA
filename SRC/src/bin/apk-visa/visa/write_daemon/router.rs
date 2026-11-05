@@ -162,6 +162,12 @@ pub(super) fn spawn(
                     if let Some(resource_name) = resource {
                         // Hand off and go straight back to reading the socket —
                         // see `worker` for why this must not run inline.
+                        // A write that lands while the hour's cycle is still
+                        // re-opening links waits for it (`the_hour::defer`).
+                        if super::the_hour::cycling()
+                            && super::the_hour::defer(topic_prefix, &resource_name, &payload) {
+                            continue;
+                        }
                         let (lock, cvar) = &*write_queue;
                         let mut q = lock.lock().unwrap();
                         enqueue(&mut q, topic_prefix, resource_name, payload.clone());
