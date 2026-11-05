@@ -77,6 +77,15 @@ pub(crate) fn spawn_visa_write_daemon(
         std::sync::Arc::new((std::sync::Mutex::new(std::collections::VecDeque::new()), std::sync::Condvar::new()));
 
     worker::spawn(write_queue.clone(), mqtt_client_sub.clone(), rescan_tx.clone());
+    // The declared instruments' top-of-the-hour commands (the router's chak-chuck).
+    super::declared_registry::spawn_chime(mqtt_client_sub.clone());
     router::spawn(mqtt_connection_sub, mqtt_client_sub, topic_to_resource, rescan_tx,
                   daemon_host, daemon_port, write_queue);
+}
+
+/// A command sent outside the queue (the top-of-the-hour chime), said on the
+/// device's `/Reply` like any other: `done`, or the error.
+pub(super) fn publish_done(client: &rumqttc::Client, topic_prefix: &str, resource: &str, command: &str,
+                           outcome: Result<(), &str>) {
+    reply::publish_reply(client, topic_prefix, resource, command, outcome.map(|()| reply::Answer::Done));
 }

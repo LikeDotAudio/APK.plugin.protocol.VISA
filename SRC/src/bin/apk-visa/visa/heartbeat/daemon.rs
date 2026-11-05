@@ -156,6 +156,10 @@ pub(crate) fn spawn_visa_heartbeat(
             let now = device_doc::now_secs();
             for (prefix, resource) in &devices {
                 let Some(doc) = device_doc::get(prefix) else { continue };
+                // Always on by its sheet (the 3235 router): no trust window.
+                if crate::visa::doc_is_always_on(&doc) {
+                    continue;
+                }
                 if let Some(fields) = device_doc::stale_fields(&doc, now) {
                     publish_patch(&client, prefix, &fields);
                     online_since.remove(prefix);
@@ -176,7 +180,11 @@ pub(crate) fn spawn_visa_heartbeat(
             // is asked instead — see `declared_presence`.
             if listen_only.lock().unwrap().contains(&resource) {
                 let probe_for = resource.clone();
-                let presence = tokio::task::spawn_blocking(move || {
+                let always_on = crate::visa::is_always_on(&resource);
+                let presence = if always_on {
+                    // Nothing to ask: present on its sheet's word.
+                    crate::visa_scan::DeclaredPresence::AlwaysOn
+                } else { tokio::task::spawn_blocking(move || {
                     let hosts: Vec<String> = apkaudio_visa::scanner::gpib_behind_gateway(&probe_for)
                         .map(|(h, _)| vec![h])
                         .unwrap_or_default();
@@ -184,7 +192,7 @@ pub(crate) fn spawn_visa_heartbeat(
                     crate::visa_scan::declared_presence(&probe_for, &listings)
                 })
                 .await
-                .unwrap_or(crate::visa_scan::DeclaredPresence::Absent);
+                .unwrap_or(crate::visa_scan::DeclaredPresence::Absent) };
                 let mut fields: Vec<(&str, serde_json::Value)> =
                     crate::visa_scan::declared_fields(presence, device_doc::now_secs())
                         .into_iter()

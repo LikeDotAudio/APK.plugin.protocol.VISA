@@ -11,6 +11,10 @@ use std::sync::{Arc, Mutex};
 pub(super) fn distrust_all(prefixes: &[String], mut publish: impl FnMut(&str, String)) -> usize {
     let mut changed = 0;
     for prefix in prefixes {
+        // Always on by its sheet (the 3235 router): a sweep never demotes it.
+        if apkaudio_bench::device_doc::get(prefix).is_some_and(|d| crate::visa::doc_is_always_on(&d)) {
+            continue;
+        }
         if let Some(payload) = apkaudio_bench::device_doc::distrust(prefix) {
             publish(prefix, payload);
             changed += 1;

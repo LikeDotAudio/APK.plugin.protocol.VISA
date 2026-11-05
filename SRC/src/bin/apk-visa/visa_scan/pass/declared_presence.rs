@@ -19,6 +19,10 @@ pub(crate) enum DeclaredPresence {
     /// the gateway in front of it is alive is all anything can observe; it is
     /// published as present on that evidence, and says so in `evidence`.
     GatewayOnly,
+    /// Its sheet says it is always on (`declared.always_on`) — owner,
+    /// 2026-11-04, for the HP 3235 router. Nothing is asked: present on the
+    /// sheet's word, and the document says so (`always_on`).
+    AlwaysOn,
     /// No gateway answered (or the resource is not behind one, so there is no
     /// one to ask). Not present.
     Absent,
@@ -33,6 +37,7 @@ impl DeclaredPresence {
         match self {
             DeclaredPresence::Listed => "listed on its gateway's bus find",
             DeclaredPresence::GatewayOnly => "gateway present now (a listen-only unit is never listed)",
+            DeclaredPresence::AlwaysOn => "always on — its sheet says so; never asked",
             DeclaredPresence::Absent => "its gateway did not answer — unreachable",
         }
     }
@@ -63,7 +68,7 @@ pub(crate) fn declared_presence(
 /// empty value is dropped by `device_doc`, so the key is absent.
 pub(crate) fn declared_fields(presence: DeclaredPresence, now: u64) -> Vec<(&'static str, String)> {
     if presence.is_present() {
-        vec![
+        let mut fields = vec![
             ("status", "declared".to_string()),
             ("connected", "1".to_string()),
             ("reachable", "1".to_string()),
@@ -71,7 +76,12 @@ pub(crate) fn declared_fields(presence: DeclaredPresence, now: u64) -> Vec<(&'st
             (apkaudio_bench::device_doc::VERIFIED_AT, now.to_string()),
             ("last_online", apkaudio_contracts::presence::ONLINE_NOW.to_string()),
             ("online_since", now.to_string()),
-        ]
+            // Kept on the document either way, so a box that stops being
+            // declared always on stops saying it.
+            (crate::visa::ALWAYS_ON_FIELD,
+             if presence == DeclaredPresence::AlwaysOn { "1" } else { "" }.to_string()),
+        ];
+        fields
     } else {
         vec![
             ("status", "unreachable".to_string()),
@@ -81,6 +91,7 @@ pub(crate) fn declared_fields(presence: DeclaredPresence, now: u64) -> Vec<(&'st
             (apkaudio_bench::device_doc::VERIFIED_AT, String::new()),
             ("last_online", String::new()),
             ("online_since", String::new()),
+            (crate::visa::ALWAYS_ON_FIELD, String::new()),
         ]
     }
 }
@@ -118,6 +129,10 @@ mod tests {
         let up = declared_fields(DeclaredPresence::GatewayOnly, now);
         assert_eq!(field(&up, "connected").as_deref(), Some("1"));
         assert_eq!(field(&up, "verified_at"), Some(now.to_string()));
+        let always = declared_fields(DeclaredPresence::AlwaysOn, now);
+        assert_eq!(field(&always, "connected").as_deref(), Some("1"));
+        assert_eq!(field(&always, "always_on").as_deref(), Some("1"));
+        assert_eq!(field(&up, "always_on").as_deref(), Some(""), "only the sheet's word makes it always on");
         let down = declared_fields(DeclaredPresence::Absent, now);
         assert_eq!(field(&down, "connected").as_deref(), Some("0"));
         assert_eq!(field(&down, "status").as_deref(), Some("unreachable"));

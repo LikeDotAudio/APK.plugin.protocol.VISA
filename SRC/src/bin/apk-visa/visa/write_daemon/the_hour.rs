@@ -88,6 +88,12 @@ fn cycle(client: &rumqttc::Client, map: &Map, queue: &WriteQueue) {
 
     // ── reconnect: open each again and ask who it is ─────────────────────
     let mut by_link: BTreeMap<String, Vec<(String, String)>> = BTreeMap::new();
+    // A listen-only box (the 3235 router) answers no `*IDN?`: asking costs its
+    // gateway the whole timeout while every other instrument on it waits. Its
+    // hour is its own chime at hh:00:00 (`declared_registry`).
+    let devices: Vec<(String, String)> = devices.into_iter()
+        .filter(|(_, r)| !crate::visa::is_listen_only(r) && !crate::visa::is_always_on(r))
+        .collect();
     for (prefix, resource) in devices {
         by_link.entry(instrument::link_key(&resource)).or_default().push((prefix, resource));
     }

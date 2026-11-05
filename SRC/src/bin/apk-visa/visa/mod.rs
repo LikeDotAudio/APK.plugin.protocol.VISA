@@ -15,6 +15,7 @@
 //! the bus), `sighting`, `probe`, `harvest`, `heartbeat/` and `write_daemon/`.
 //! This file only declares them and re-exports what `visa_scan` uses.
 
+mod declared_registry;
 mod harvest;
 mod heartbeat;
 mod narration;
@@ -25,6 +26,8 @@ mod sighting;
 mod test_support;
 mod write_daemon;
 
+pub(crate) use declared_registry::{Chime, ALWAYS_ON_FIELD};
+pub(crate) use declared_registry::{doc_is_always_on, is_always_on, is_listen_only, replace as declare};
 pub(crate) use harvest::harvest_retained_documents;
 pub(crate) use heartbeat::spawn_visa_heartbeat;
 pub(crate) use narration::{scan_log, set_scan_state};
