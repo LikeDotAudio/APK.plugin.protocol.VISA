@@ -81,7 +81,7 @@ pub(super) async fn run_pass(
     let (serial, mut gateway_listings) =
         sweep::sweep(mqtt_client, &mut pass, &warm, gateway_listings).await;
     apk_plugin_runner::tick();
-    serial::publish_serial(mqtt_client, &mut pass.scan_topic_to_resource, &serial).await;
+    serial::publish_serial(mqtt_client, &mut pass.scan_topic_to_resource, &shared.topic_to_resource, &serial).await;
     apk_plugin_runner::tick();
     declared::publish_declared(mqtt_client, root, &mut gateway_listings,
                                &mut pass.scan_topic_to_resource, &shared.listen_only).await;
