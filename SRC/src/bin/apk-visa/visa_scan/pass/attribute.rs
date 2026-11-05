@@ -47,7 +47,7 @@ impl Pass {
                 {
                     let own = merged.get("serial").and_then(|v| v.as_str()).unwrap_or("").to_string();
                     if let Some(tag) = apkaudio_visa::asset_tags::asset_tag(
-                        apkaudio_visa::asset_tags::declared(), &model, &own,
+                        &apkaudio_visa::asset_tags::declared(), &model, &own,
                         &apkaudio_visa::asset_tags::Locators::of_resource(&dev))
                     {
                         merged.insert("asset_tag".to_string(), serde_json::Value::String(tag));
@@ -59,6 +59,16 @@ impl Pass {
                 // orders sources USB -> mDNS -> subnet sweep, so the more
                 // specific discovery (and VXI-11 INSTR before raw SOCKET)
                 // is the one that survives.
+                // A person's declaration for this place: the answer agrees
+                // with it ("seen"), or contradicts it — then the instrument is
+                // believed and the declaration is said to be wrong, loudly.
+                if let Some(mismatch) = super::identified::check_declaration(
+                    &mut merged, &dev, &model, &apkaudio_visa::declarations::current())
+                {
+                    scan_log(mqtt_client, "error", format!(
+                        "🚩 {} — {mismatch}", apkaudio_visa::declarations::MISMATCH_CODE));
+                }
+
                 let (serial, serial_is_usable) = usable_serial(&merged);
                 if serial_is_usable {
                     let identity = (model.clone(), serial.clone());

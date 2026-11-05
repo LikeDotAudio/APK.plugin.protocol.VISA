@@ -103,7 +103,9 @@ impl AssetTags {
         [at.usb_serial.as_str(), at.port_path.as_str(), tty, at.resource.as_str()]
             .into_iter()
             .filter(|l| !l.is_empty())
-            .find_map(|l| self.0.iter().find(|(k, _)| k == l).map(|(_, tag)| tag.clone()))
+            .find_map(|l| self.0.iter()
+                .find(|(k, _)| k == l || (l == at.resource && crate::declarations::same_resource(k, l)))
+                .map(|(_, tag)| tag.clone()))
     }
 
     pub fn is_empty(&self) -> bool {
@@ -111,17 +113,23 @@ impl AssetTags {
     }
 }
 
-/// The process's declarations: `APK_ASSET_TAGS` when set and not empty, else
-/// `asset_tags` from the settings (compiled-in `config.ini` + `APK_PLUGIN_CONFIG`).
-pub fn declared() -> &'static AssetTags {
-    static DECLARED: OnceLock<AssetTags> = OnceLock::new();
-    DECLARED.get_or_init(|| {
+/// The process's declarations: every `tag` in the Rosetta Stone override
+/// (`declarations::current`, INSTRUMENTS/_komand/declared.json) first, then
+/// `APK_ASSET_TAGS` when set and not empty, else `asset_tags` from the
+/// settings (compiled-in `config.ini` + `APK_PLUGIN_CONFIG`). The first
+/// declaration for a locator wins, so the file does.
+pub fn declared() -> AssetTags {
+    static CONFIGURED: OnceLock<AssetTags> = OnceLock::new();
+    let configured = CONFIGURED.get_or_init(|| {
         let spec = std::env::var("APK_ASSET_TAGS")
             .ok()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or_else(|| crate::settings::settings().asset_tags.clone());
         AssetTags::parse(&spec)
-    })
+    });
+    let mut tags = crate::declarations::current().asset_tags();
+    tags.extend(configured.0.iter().cloned());
+    AssetTags(tags)
 }
 
 /// What an instrument is filed under, given what it said its serial was.

@@ -53,7 +53,7 @@ pub fn rows_for(
     findings: Vec<SerialFinding>,
     now: u64,
 ) -> Vec<SerialRow> {
-    rows_for_with(findings, now, crate::asset_tags::declared())
+    rows_for_with(findings, now, &crate::asset_tags::declared())
 }
 
 /// [`rows_for`] with the asset-tag declarations passed in, testable without

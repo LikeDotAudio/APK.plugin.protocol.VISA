@@ -68,7 +68,7 @@ pub(crate) fn declared_presence(
 /// empty value is dropped by `device_doc`, so the key is absent.
 pub(crate) fn declared_fields(presence: DeclaredPresence, now: u64) -> Vec<(&'static str, String)> {
     if presence.is_present() {
-        let mut fields = vec![
+        let fields = vec![
             ("status", "declared".to_string()),
             ("connected", "1".to_string()),
             ("reachable", "1".to_string()),
@@ -94,6 +94,29 @@ pub(crate) fn declared_fields(presence: DeclaredPresence, now: u64) -> Vec<(&'st
             (crate::visa::ALWAYS_ON_FIELD, String::new()),
         ]
     }
+}
+
+/// The presence half of a document for something NOT verified: a GPIB listener
+/// that never answered `*IDN?` (status `listed`), or a talking model a person
+/// declared that has not answered (status `declared`).
+///
+/// KINDA, NOT ONLINE. Being listed on a gateway's bus find says SOMETHING
+/// holds that address; it is not the instrument saying who it is. Owner,
+/// 2026-11-05: the 66000A slot he had pulled still read Online. So: connected
+/// 0, `reachable` only while listed, no `verified_at` — and with no proof of
+/// its own the document goes when the listing goes (`settle` wipes what was
+/// not re-published and is not fresh).
+pub(crate) fn unverified_fields(status: &str, listed: bool, evidence: &str) -> Vec<(&'static str, String)> {
+    vec![
+        ("status", status.to_string()),
+        ("connected", "0".to_string()),
+        ("reachable", if listed { "1" } else { "0" }.to_string()),
+        ("evidence", evidence.to_string()),
+        (apkaudio_bench::device_doc::VERIFIED_AT, String::new()),
+        ("last_online", String::new()),
+        ("online_since", String::new()),
+        (crate::visa::ALWAYS_ON_FIELD, String::new()),
+    ]
 }
 
 #[cfg(test)]
@@ -142,5 +165,21 @@ mod tests {
         let doc = apkaudio_bench::device_doc::parse(payload.as_bytes()).unwrap();
         assert!(!doc.contains_key("verified_at"));
         assert!(!apkaudio_bench::device_doc::is_fresh(&doc, now));
+    }
+
+    #[test]
+    fn listed_and_silent_is_kinda_never_online() {
+        let now = 1_700_000_000;
+        let f = unverified_fields("listed", true, "listed on its gateway's bus; has not answered *IDN?");
+        let field = |k: &str| f.iter().find(|(key, _)| *key == k).map(|(_, v)| v.clone());
+        assert_eq!(field("status").as_deref(), Some("listed"));
+        assert_eq!(field("connected").as_deref(), Some("0"), "a listing is not an answer");
+        assert_eq!(field("reachable").as_deref(), Some("1"));
+        let payload = apkaudio_bench::device_doc::put("test/listed/Dev0",
+            apkaudio_bench::device_doc::from_pairs(f));
+        let doc = apkaudio_bench::device_doc::parse(payload.as_bytes()).unwrap();
+        assert!(!doc.contains_key("verified_at"), "no proof of its own");
+        assert!(!apkaudio_bench::device_doc::is_fresh(&doc, now),
+                "so settle wipes it the pass its listing goes");
     }
 }

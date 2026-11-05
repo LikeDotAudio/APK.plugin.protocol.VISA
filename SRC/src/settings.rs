@@ -115,6 +115,10 @@ pub struct Settings {
     /// Where an on-disk knownDevices.json may override the compiled-in table, each
     /// tried at every ancestor of the working directory (RP-14: paths are config).
     pub known_devices: Vec<String>,
+    /// Where the on-disk `declared.json` (the Rosetta Stone override) may be:
+    /// an absolute path as is, a relative one at every ancestor of the working
+    /// directory. `APK_DECLARATIONS` wins; none found = the compiled-in copy.
+    pub declarations: Vec<String>,
     /// The instrument library (INSTRUMENTS: `.komand` tables, `.gui`
     /// templates). `APK_INSTRUMENTS_DIR` overrides it. No compile-time
     /// fallback into a sibling checkout (audit 2026-10-30 #2).
@@ -210,6 +214,7 @@ impl Settings {
             bench_roster: r.list("bench_roster")?,
             gateway_lists: r.list("gateway_lists")?,
             known_devices: r.list("known_devices")?,
+            declarations: r.list("declarations")?,
             instruments_dir: r.text("instruments_dir")?,
             mdns_service_types: r.list("mdns_service_types")?,
             mdns_window: r.ms("mdns_window_ms")?,

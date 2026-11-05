@@ -74,6 +74,17 @@ services:
         read_only: true
         bind:
           propagation: rprivate
+      # THE ROSETTA STONE OVERRIDE, LIVE (owner, 2026-11-05): the checkout's
+      # INSTRUMENTS/_komand, read-only, so a declaration made on the Discovery
+      # page (written by the engine into declared.json) is filed on the next
+      # pass, not the next build. `declarations` in config.ini names
+      # /opt/apk/komand/declared.json first; absent, the compiled-in copy.
+      - type: bind
+        source: "${APKAUDIO_REPO:-${PWD}}/PODS/POD.THICK/INSTRUMENTS/_komand"
+        target: /opt/apk/komand
+        read_only: true
+        bind:
+          propagation: rprivate
     environment:
       APK_SERIAL_DEV_DIR: /host-dev
       # DECLARED LINE SETTINGS — `key=baud framing [flow]`, comma-separated; key

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use crate::visa::scan_log;
 
-use super::declared_presence::{declared_fields, declared_presence, DeclaredPresence};
+use super::declared_presence::{declared_presence, DeclaredPresence};
 
 /// ── FOUND ON THE BUS, SILENT TO `*IDN?` ─────────────────────────────
 ///
@@ -16,9 +16,11 @@ use super::declared_presence::{declared_fields, declared_presence, DeclaredPrese
 /// a frame's slot (`gpib7,30,1` — a module of an HP 66000A), a unit
 /// busy on its one bus, a listen-only box nobody has declared. It was
 /// logged and dropped, so a device the gateway could SEE was on no
-/// list. It is published now as Unknown, `status: unidentified`,
-/// present on the gateway's word — the same evidence a declared unit
-/// is held to — and asked `*IDN?` again next pass like everything else.
+/// list. It is published now as Unknown, `status: listed` — KINDA, not
+/// Online: connected 0, no `verified_at`, so it goes the pass its listing
+/// goes (owner, 2026-11-05: a pulled 66000A module still read Online) —
+/// and asked `*IDN?` again next pass like everything else. A person can
+/// declare what it is (INSTRUMENTS/_komand/declared.json).
 /// Declared instruments and anything that identified on another pass
 /// already hold their resource and are left alone.
 pub(super) fn publish_unknown(
@@ -59,7 +61,6 @@ pub(super) fn publish_unknown(
         let dev_id = apkaudio_bench::dev_id::dev_id(&resource, "");
         let topic_prefix = apkaudio_visa::bus_topics::device_prefix("Unknown", "Unknown", &dev_id);
         scan_topic_to_resource.insert(topic_prefix.clone(), resource.clone());
-        let now = apkaudio_bench::device_doc::now_secs();
         let mut pairs: Vec<(&str, String)> = [
             ("model", "Unknown"),
             ("manufacturer", "Unknown"),
@@ -70,10 +71,9 @@ pub(super) fn publish_unknown(
             ("firmware", ""),
             ("raw_idn", ""),
         ].map(|(k, v)| (k, v.to_string())).to_vec();
-        pairs.extend(declared_fields(DeclaredPresence::Listed, now));
-        if let Some(status) = pairs.iter_mut().find(|(k, _)| *k == "status") {
-            status.1 = "unidentified".to_string();
-        }
+        // KINDA: listed, not answering — never Online (see `unverified_fields`).
+        pairs.extend(super::declared_presence::unverified_fields(
+            "listed", true, "listed on its gateway's bus find; has not answered *IDN?"));
         let doc = apkaudio_bench::device_doc::from_pairs(pairs);
         crate::visa::send_state(mqtt_client, topic_prefix.clone(), true,
             apkaudio_bench::device_doc::put(&topic_prefix, doc).into_bytes());

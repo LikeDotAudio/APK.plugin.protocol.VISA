@@ -78,6 +78,7 @@ reads = [
     "bench_roster",
     "gateway_lists",
     "known_devices",
+    "declarations",
     "presence_protocols",
     "presence_inactive_after_s",
     "mdns_service_types",

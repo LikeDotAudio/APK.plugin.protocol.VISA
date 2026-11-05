@@ -18,6 +18,8 @@ pub mod scanner;
 pub mod settings;
 pub mod bus_topics;
 pub mod asset_tags;
+// The Rosetta Stone override: what a person declared is at a locator.
+pub mod declarations;
 // The native VXI-11 client and the one-question exchange over it (or a raw
 // SCPI socket, or a serial port) — what the `python3 -c` probe and write were.
 pub mod vxi11;

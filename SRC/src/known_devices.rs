@@ -6,6 +6,8 @@ use std::fs;
 
 #[derive(Deserialize)]
 struct DeviceInfo {
+    #[serde(default)]
+    manufacturer: String,
     #[serde(rename = "type")]
     device_type: String,
     notes: String,
@@ -66,4 +68,9 @@ pub fn get_device_info(model: &str) -> (String, String) {
     } else {
         ("Unknown Instrument".to_string(), "Not in Knowledge Base".to_string())
     }
+}
+
+/// The manufacturer `knownDevices.json` names for a model, when it holds it.
+pub fn get_manufacturer(model: &str) -> Option<String> {
+    load_kb().get(model).map(|info| info.manufacturer.clone()).filter(|m| !m.is_empty())
 }

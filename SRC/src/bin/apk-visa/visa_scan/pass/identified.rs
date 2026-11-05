@@ -26,6 +26,31 @@ pub(super) fn identify(dev: &str, parsed: &serde_json::Value) -> (Doc, String, S
 ///
 /// This bench has four HP 34401A DMMs that all report serial "0"; keying on
 /// (model, serial) alone would silently merge four real instruments into one.
+/// Hold an answer against the declaration for its place, if any.
+///
+/// Agreeing: the document carries the declaration, `declaration_state: seen`.
+/// Contradicting: `declaration_state: mismatch`, `problem: declaration_mismatch`
+/// and the detail — returned for the log. The instrument's own answer is what
+/// the rest of the document says either way.
+pub(super) fn check_declaration(
+    merged: &mut Doc,
+    resource: &str,
+    model: &str,
+    decls: &apkaudio_visa::declarations::Declarations,
+) -> Option<String> {
+    let decl = decls.at(&apkaudio_visa::asset_tags::Locators::of_resource(resource))?;
+    decl.model.as_ref()?;
+    merged.insert("declaration".to_string(), decl.to_json());
+    let mismatch = decl.mismatch(model);
+    merged.insert("declaration_state".to_string(),
+                  serde_json::Value::from(if mismatch.is_some() { "mismatch" } else { "seen" }));
+    if let Some(detail) = &mismatch {
+        merged.insert("problem".to_string(), serde_json::Value::from(apkaudio_visa::declarations::MISMATCH_CODE));
+        merged.insert("problem_detail".to_string(), serde_json::Value::from(detail.clone()));
+    }
+    mismatch
+}
+
 pub(super) fn usable_serial(merged: &Doc) -> (String, bool) {
     let serial = merged.get("serial").and_then(|v| v.as_str()).unwrap_or("").trim().to_string();
     let serial_is_usable = apkaudio_bench::device_doc::usable_serial(&serial).is_some();
@@ -127,6 +152,31 @@ mod consumer_contract {
         assert_eq!(device_doc::text(&read, "resource"), resource);
         assert_eq!(device_doc::usable_serial(&device_doc::text(&read, "serial")).as_deref(), Some("3146A12345"));
         assert_eq!(device_doc::text(&read, "status"), "identified");
+    }
+
+    #[test]
+    fn an_answer_is_held_against_its_declaration_and_believed() {
+        let decls = apkaudio_visa::declarations::Declarations::parse(r#"{"declarations":{
+            "TCPIP::44.44.44.222::gpib7,10::INSTR":{"model":"3235","declared_by":"O","declared_at":"2026-11-05"}}}"#,
+            "t").unwrap();
+        let r = "TCPIP0::44.44.44.222::gpib7,10::INSTR";
+        let answer = serde_json::json!({"manufacturer":"HEWLETT-PACKARD","model":"34401A","serial":"0","raw_idn":"HP,34401A,0,1"});
+        let (mut doc, model, _) = identify(r, &answer);
+        let said = check_declaration(&mut doc, r, &model, &decls).expect("a 34401A is not a 3235");
+        assert!(said.contains("believed"));
+        assert_eq!(doc["problem"], "declaration_mismatch");
+        assert_eq!(doc["declaration_state"], "mismatch");
+        assert_eq!(doc["model"], "34401A", "the instrument's own answer stands");
+
+        let agree = serde_json::json!({"manufacturer":"HP","model":"3235","raw_idn":"HP,3235"});
+        let (mut doc, model, _) = identify(r, &agree);
+        assert!(check_declaration(&mut doc, r, &model, &decls).is_none());
+        assert_eq!(doc["declaration_state"], "seen");
+        assert!(doc.get("problem").is_none());
+
+        let (mut doc, model, _) = identify("TCPIP::44.44.44.222::gpib7,11::INSTR", &agree);
+        assert!(check_declaration(&mut doc, "TCPIP::44.44.44.222::gpib7,11::INSTR", &model, &decls).is_none());
+        assert!(doc.get("declaration").is_none(), "undeclared is untouched");
     }
 
     #[test]
