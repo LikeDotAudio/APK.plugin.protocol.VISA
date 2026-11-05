@@ -30,7 +30,9 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::settings::Settings;
@@ -136,6 +138,53 @@ impl Drop for InFlight {
 }
 
 // ── errors ─────────────────────────────────────────────────────────────────
+
+// ── one exchange per gateway at a time ─────────────────────────────────────
+//
+// THE GOLDEN RULE OF GPIB (owner, 2026-11-04): one exchange in flight per
+// instrument. The write daemon already ran one job per link, but the scan's
+// and the heartbeat's *IDN? probes came in beside it on the same gateway —
+// and each read the other's answer: the 66104A at gpib7,30,6 answered *IDN?
+// with "+16" and was published as an unknown. Every VXI-11 exchange now takes
+// its HOST's turn here, whoever asks, for as long as its link is open.
+
+fn turns() -> &'static (Mutex<HashSet<String>>, Condvar) {
+    static TURNS: OnceLock<(Mutex<HashSet<String>>, Condvar)> = OnceLock::new();
+    TURNS.get_or_init(|| (Mutex::new(HashSet::new()), Condvar::new()))
+}
+
+/// This host's turn, held until dropped.
+pub struct HostTurn(String);
+
+impl HostTurn {
+    /// Wait for `host` to be free — never past `deadline` (TimedOut), never once
+    /// the process is stopping (Stopped).
+    pub fn take(host: &str, deadline: Instant) -> Result<HostTurn, Vxi11Error> {
+        let key = host.to_ascii_lowercase();
+        let (lock, cvar) = turns();
+        let mut busy = lock.lock().unwrap();
+        while busy.contains(&key) {
+            if stopping() {
+                return Err(Vxi11Error::Stopped);
+            }
+            let left = remaining(deadline);
+            if left.is_zero() {
+                return Err(Vxi11Error::TimedOut);
+            }
+            busy = cvar.wait_timeout(busy, left.min(Duration::from_millis(100))).unwrap().0;
+        }
+        busy.insert(key.clone());
+        Ok(HostTurn(key))
+    }
+}
+
+impl Drop for HostTurn {
+    fn drop(&mut self) {
+        let (lock, cvar) = turns();
+        lock.lock().unwrap().remove(&self.0);
+        cvar.notify_all();
+    }
+}
 
 /// Why an exchange did not produce an answer.
 #[derive(Debug)]
@@ -646,6 +695,7 @@ pub fn exchange(x: &Exchange<'_>, s: &Settings) -> Result<String, Vxi11Error> {
 /// because [`decode_reply`] drops every byte that is not UTF-8.
 pub fn exchange_bytes(x: &Exchange<'_>, s: &Settings) -> Result<Vec<u8>, Vxi11Error> {
     let Some(_counted) = InFlight::enter() else { return Err(Vxi11Error::Stopped) };
+    let _turn = HostTurn::take(x.host, x.deadline)?;   // one exchange per gateway: see `HostTurn`
     let mut channel = Channel::open(x.host, x.deadline, s)?;
     let wait = x.io_timeout + s.gateway_margin;
     let link = channel.create_link(x.device, x.io_timeout.min(s.link_lock_timeout_cap), wait)?;

@@ -330,3 +330,24 @@ fn a_set_is_written_and_not_read() {
 fn invalid_utf8_is_dropped_and_the_terminator_trimmed() {
     assert_eq!(decode_reply(b"  AB\xffC\r\n"), "ABC");
 }
+
+#[test]
+fn one_exchange_per_gateway_a_second_asker_waits_its_turn_never_past_its_deadline() {
+    let first = HostTurn::take("turn-test.gateway", Instant::now() + Duration::from_secs(1)).expect("free");
+    // another gateway is not held up
+    let other = HostTurn::take("turn-test.other", Instant::now() + Duration::from_millis(50));
+    assert!(other.is_ok());
+    // the same gateway (any case) waits — and gives up at its deadline, as a timeout
+    let t0 = Instant::now();
+    let waited = HostTurn::take("TURN-TEST.gateway", Instant::now() + Duration::from_millis(150));
+    assert!(matches!(waited, Err(Vxi11Error::TimedOut)));
+    assert!(t0.elapsed() >= Duration::from_millis(140));
+    // freed, it goes at once
+    let releaser = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(50));
+        drop(first);
+    });
+    let next = HostTurn::take("turn-test.gateway", Instant::now() + Duration::from_secs(2));
+    assert!(next.is_ok());
+    releaser.join().unwrap();
+}
