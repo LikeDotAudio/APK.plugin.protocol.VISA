@@ -57,6 +57,20 @@ pub enum Resource {
     Unsupported { reason: String },
 }
 
+/// The LINK a resource is reached over — what two commands must not use at
+/// the same time. Every GPIB address behind one gateway shares its host; a
+/// socket is its host:port; a tty and a USB device are themselves. The write
+/// daemon runs commands on different links in parallel, one per link.
+pub fn link_key(resource: &str) -> String {
+    match parse_resource(resource) {
+        Resource::Vxi11 { host, .. } => format!("vxi11:{}", host.to_ascii_lowercase()),
+        Resource::Socket { host, port } => format!("socket:{}:{port}", host.to_ascii_lowercase()),
+        Resource::Serial { path } => format!("serial:{path}"),
+        Resource::Usb { resource } => format!("usb:{resource}"),
+        Resource::Unsupported { .. } => format!("other:{resource}"),
+    }
+}
+
 /// Parse one VISA resource string. Case-insensitive in its keywords, as VISA is.
 pub fn parse_resource(resource: &str) -> Resource {
     let resource = resource.trim();

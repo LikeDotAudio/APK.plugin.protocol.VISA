@@ -138,6 +138,14 @@ pub struct Settings {
     /// What clears the instrument's status and error queue.
     pub clear_command: String,
 
+    // ── speed, and the red flag ─────────────────────────────────────────
+    /// Links served at once by the write daemon (one command per link at a time).
+    pub write_workers: usize,
+    /// An ordinary command slower than this is a red flag.
+    pub slow_command: Duration,
+    /// A bulk command (`is_bulk`) slower than this is a red flag.
+    pub slow_bulk_command: Duration,
+
     // ── identity ────────────────────────────────────────────────────────
     /// `locator=TAG; …` — the asset tags of instruments with no serial of
     /// their own. Read through `asset_tags::declared` (APK_ASSET_TAGS wins).
@@ -212,6 +220,9 @@ impl Settings {
             error_query_timeout: r.ms("error_query_timeout_ms")?,
             failures_before_clear: r.number("failures_before_clear")?,
             clear_command: r.text("clear_command")?,
+            write_workers: r.number("write_workers")?,
+            slow_command: r.ms("slow_command_ms")?,
+            slow_bulk_command: r.ms("slow_bulk_command_ms")?,
             asset_tags: r.text("asset_tags")?,
         })
     }
@@ -249,6 +260,11 @@ impl Settings {
     /// so an absent instrument still fails fast; only the TRANSFER is long.
     pub fn write_timeout_for(&self, command: &str) -> Duration {
         if self.is_bulk(command) { self.bulk_timeout } else { self.write_timeout }
+    }
+
+    /// How long this command may take before it is a red flag.
+    pub fn slow_after(&self, command: &str) -> Duration {
+        if self.is_bulk(command) { self.slow_bulk_command } else { self.slow_command }
     }
 }
 

@@ -6,6 +6,7 @@
 
 mod diagnose;
 mod queue;
+mod red_flag;
 mod refresh;
 mod reply;
 mod router;

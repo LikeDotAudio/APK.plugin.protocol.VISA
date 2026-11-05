@@ -7,30 +7,88 @@ use apkaudio_visa::settings::settings;
 
 use super::diagnose::diagnose_failure;
 use super::queue::WriteQueue;
-use super::reply::{publish_reply, publish_reply_with, Answer};
+use super::red_flag;
+use super::reply::{publish_reply_with, Answer};
 use crate::visa::publish::publish_patch;
 
-/// Instrument writes run on their OWN thread — see `queue` for why, and for
+/// Links busy right now. Read and changed ONLY while the queue's lock is held,
+/// so "take the oldest job whose link is free" is one atomic step.
+type Busy = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+/// Failures IN A ROW, per resource. Any success zeroes it.
+type Failures = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>;
+
+/// Instrument writes run on their OWN threads — see `queue` for why, and for
 /// what the queue drops before a job gets here.
+///
+/// AS FAST AS THE LINKS ALLOW. `write_workers` threads share the queue; each
+/// takes the OLDEST job whose link (`instrument::link_key`) nobody is using,
+/// so a slow instrument holds up only its own link. One thread used to serve
+/// every instrument: a 9600-baud meter's reading or a scope's 18 KB trace
+/// stalled every other instrument's command behind it. Order per link is
+/// arrival order, as before.
 pub(super) fn spawn(
     write_queue: WriteQueue,
     mqtt_client_worker: rumqttc::Client,
     rescan_tx_worker: tokio::sync::mpsc::Sender<()>,
 ) {
-    std::thread::spawn(move || {
-        let (lock, cvar) = &*write_queue;
-        // Failures IN A ROW, per resource. Any success zeroes it. Lives
-        // here because this thread is the only one that talks to them.
-        let mut failures: std::collections::HashMap<String, u32> = std::collections::HashMap::new();
-        loop {
-            let job = {
-                let mut q = lock.lock().unwrap();
-                while q.is_empty() {
-                    q = cvar.wait(q).unwrap();
-                }
-                q.pop_front()
-            };
-            let Some((topic_prefix, resource_name, payload)) = job else { continue };
+    let busy: Busy = Default::default();
+    let failures: Failures = Default::default();
+    for _ in 0..settings().write_workers.max(1) {
+        let (q, c, r, b, f) = (write_queue.clone(), mqtt_client_worker.clone(), rescan_tx_worker.clone(),
+                               busy.clone(), failures.clone());
+        std::thread::spawn(move || run(q, c, r, b, f));
+    }
+}
+
+/// Take the oldest queued job whose link is free, marking the link busy.
+/// Blocks until there is one.
+fn take(write_queue: &WriteQueue, busy: &Busy) -> (super::queue::WriteJob, String) {
+    let (lock, cvar) = &**write_queue;
+    let mut q = lock.lock().unwrap();
+    loop {
+        {
+            let mut busy = busy.lock().unwrap();
+            let free = q.iter().position(|(_, resource, _)| !busy.contains(&apkaudio_visa::instrument::link_key(resource)));
+            if let Some(i) = free {
+                let job = q.remove(i).expect("position is in range");
+                let link = apkaudio_visa::instrument::link_key(&job.1);
+                busy.insert(link.clone());
+                return (job, link);
+            }
+        }
+        q = cvar.wait(q).unwrap();
+    }
+}
+
+/// Free a link and wake every worker: a job waiting on it may now run.
+fn release(write_queue: &WriteQueue, busy: &Busy, link: &str) {
+    let (lock, cvar) = &**write_queue;
+    let _q = lock.lock().unwrap();
+    busy.lock().unwrap().remove(link);
+    cvar.notify_all();
+}
+
+fn run(write_queue: WriteQueue, mqtt_client_worker: rumqttc::Client,
+       rescan_tx_worker: tokio::sync::mpsc::Sender<()>, busy: Busy, failures: Failures) {
+    loop {
+        let (job, link) = take(&write_queue, &busy);
+        execute(job, &mqtt_client_worker, &rescan_tx_worker, &failures);
+        release(&write_queue, &busy, &link);
+    }
+}
+
+/// The 🚩 line, said for every flagged exchange.
+fn say_flag(resource: &str, command: &str, flag: &serde_json::Value) {
+    eprintln!("      🚩 [VISA RED FLAG] {} {} on {} — {} ms: {}", flag["kind"].as_str().unwrap_or("?"), command,
+              resource, flag["elapsed_ms"], flag["why"].as_str().unwrap_or(""));
+}
+
+/// One exchange: run it, time it, answer on `/Reply`, flag it when it failed or was slow.
+fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
+           rescan_tx_worker: &tokio::sync::mpsc::Sender<()>, failures: &Failures) {
+    {
+        {
+            let (topic_prefix, resource_name, payload) = job;
 
             println!("   📡 [VISA MQTT] Executing on {} -> {}", resource_name, payload);
 
@@ -51,7 +109,11 @@ pub(super) fn spawn(
             // could not tell "still working" from "gave up" and had to put
             // a clock on it. Now the one who asked blocks on its answer and
             // the answer always comes: the reply, or the error that ended it.
-            let raw = match apkaudio_visa::instrument::write_bytes(&resource_name, &payload, settings()) {
+            let started = std::time::Instant::now();
+            let result = apkaudio_visa::instrument::write_bytes(&resource_name, &payload, settings());
+            let elapsed = started.elapsed();
+            let elapsed_ms = ("elapsed_ms", serde_json::json!(elapsed.as_millis() as u64));
+            let raw = match result {
                 Ok(raw) => raw,
                 // A failure is not a reading.
                 //
@@ -66,33 +128,50 @@ pub(super) fn spawn(
                 // which is an event and not state, carries it.
                 Err(why) => {
                     eprintln!("      ⚠️ [VISA MQTT] {} -> ERROR: {}", resource_name, why);
-                    let in_row = failures.entry(resource_name.clone()).or_insert(0);
-                    *in_row += 1;
-                    let d = diagnose_failure(&resource_name, &payload, *in_row, settings());
+                    let in_row = {
+                        let mut f = failures.lock().unwrap();
+                        let n = f.entry(resource_name.clone()).or_insert(0);
+                        *n += 1;
+                        *n
+                    };
+                    // CHECKED: the instrument is asked why (its error queue).
+                    let d = diagnose_failure(&resource_name, &payload, in_row, settings());
                     if d.cleared {
                         // A clean slate: the next failure counts from one,
                         // and clears again only after as many more.
-                        *in_row = 0;
+                        failures.lock().unwrap().insert(resource_name.clone(), 0);
                     }
                     let said = format!("{why} — {}", d.reason);
                     eprintln!("      🔎 [VISA MQTT] {} -> {}", resource_name, d.reason);
-                    publish_reply_with(&mqtt_client_worker, &topic_prefix, &resource_name, &payload,
-                                       Err(&said), &d.fields());
+                    // LOGGED and FLAGGED: 🚩 here, red_flag on /Reply (the ticket).
+                    let mut fields = d.fields();
+                    fields.push(elapsed_ms.clone());
+                    if let Some(flag) = red_flag::assess(&payload, elapsed, Some(&said), settings()) {
+                        say_flag(&resource_name, &payload, &flag);
+                        fields.push(("red_flag", flag));
+                    }
+                    publish_reply_with(mqtt_client_worker, &topic_prefix, &resource_name, &payload,
+                                       Err(&said), &fields);
                     // The same drained queue the heartbeat's check-in
                     // writes, on the same field, so the device's document
                     // says what its last refusal was.
                     if let Ok(queue) = &d.queue {
                         if !queue.is_empty() {
-                            publish_patch(&mqtt_client_worker, &topic_prefix, &[(
+                            publish_patch(mqtt_client_worker, &topic_prefix, &[(
                                 "error",
                                 apkaudio_visa::pyvisa_wrapper::render_error_queue(queue).into(),
                             )]);
                         }
                     }
-                    continue;
+                    return;
                 }
             };
-            failures.remove(&resource_name);
+            failures.lock().unwrap().remove(&resource_name);
+            let mut fields = vec![elapsed_ms];
+            if let Some(flag) = red_flag::assess(&payload, elapsed, None, settings()) {
+                say_flag(&resource_name, &payload, &flag);
+                fields.push(("red_flag", flag));
+            }
             if settings().wants_reply(&payload) {
                 // A definite-length block or a HOYI frame (trailing terminator
                 // allowed) whose payload is NOT text: a picture, BYTE/WORD
@@ -133,14 +212,54 @@ pub(super) fn spawn(
                 // KOMAND look the command up and publish each field as its
                 // own reading. Non-retained: this is an event about one
                 // exchange, while the readings it produces are state.
-                publish_reply(&mqtt_client_worker, &topic_prefix, &resource_name, &payload,
-                              Ok(if block { Answer::Block(&raw) } else { Answer::Text(&out_str) }));
+                publish_reply_with(mqtt_client_worker, &topic_prefix, &resource_name, &payload,
+                              Ok(if block { Answer::Block(&raw) } else { Answer::Text(&out_str) }), &fields);
                 let write_topic = format!("{}/Write", topic_prefix);
                 apk_plugin_runner::loopback::published(
                     mqtt_client_worker.publish(write_topic, rumqttc::QoS::AtLeastOnce, true, "").is_ok());
             } else {
-                publish_reply(&mqtt_client_worker, &topic_prefix, &resource_name, &payload, Ok(Answer::Done));
+                publish_reply_with(mqtt_client_worker, &topic_prefix, &resource_name, &payload, Ok(Answer::Done), &fields);
             }
         }
-    });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn queue_of(jobs: &[(&str, &str)]) -> WriteQueue {
+        let q: std::collections::VecDeque<_> = jobs.iter()
+            .map(|(r, p)| ("t".to_string(), r.to_string(), p.to_string())).collect();
+        std::sync::Arc::new((std::sync::Mutex::new(q), std::sync::Condvar::new()))
+    }
+
+    #[test]
+    fn a_busy_link_is_skipped_and_the_next_link_runs() {
+        // Two GPIB addresses behind one gateway, then a serial meter.
+        let q = queue_of(&[("TCPIP::10.0.0.5::gpib0,7::INSTR", ":WAV:DATA?"),
+                           ("TCPIP::10.0.0.5::gpib0,22::INSTR", "*IDN?"),
+                           ("ASRL/dev/ttyUSB0::INSTR", ":MEAS:VOLT:DC?")]);
+        let busy: Busy = Default::default();
+        let (first, gw) = take(&q, &busy);
+        assert_eq!(first.2, ":WAV:DATA?");
+        // The gateway is busy with the trace: the meter is next, not the 2nd GPIB address.
+        let (second, tty) = take(&q, &busy);
+        assert_eq!(second.2, ":MEAS:VOLT:DC?");
+        release(&q, &busy, &gw);
+        let (third, _) = take(&q, &busy);
+        assert_eq!(third.1, "TCPIP::10.0.0.5::gpib0,22::INSTR");
+        release(&q, &busy, &tty);
+    }
+
+    #[test]
+    fn one_link_keeps_arrival_order() {
+        let q = queue_of(&[("ASRL/dev/ttyUSB0::INSTR", "CONF:VOLT:DC"), ("ASRL/dev/ttyUSB0::INSTR", "READ?")]);
+        let busy: Busy = Default::default();
+        let (a, link) = take(&q, &busy);
+        assert_eq!(a.2, "CONF:VOLT:DC");
+        assert_eq!(q.0.lock().unwrap().len(), 1, "the second waits for the link, not run beside it");
+        release(&q, &busy, &link);
+        assert_eq!(take(&q, &busy).0 .2, "READ?");
+    }
 }

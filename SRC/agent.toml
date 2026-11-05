@@ -88,6 +88,9 @@ reads = [
     "error_drain_max",
     "error_query_timeout_ms",
     "failures_before_clear",
+    "write_workers",
+    "slow_command_ms",
+    "slow_bulk_command_ms",
     "clear_command",
     "asset_tags",
 ]
