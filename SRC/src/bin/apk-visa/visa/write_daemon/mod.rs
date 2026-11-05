@@ -10,6 +10,7 @@ mod red_flag;
 mod refresh;
 mod reply;
 mod router;
+mod the_hour;
 mod topics;
 mod worker;
 

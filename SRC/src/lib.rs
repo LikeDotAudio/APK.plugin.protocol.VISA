@@ -37,3 +37,5 @@ pub use apkaudio_bench::device_doc;
 /// `apkaudio_contracts::self_test` for the two inputs and the withdrawal the
 /// first of them performs. PLAN-459.01.
 pub mod self_test;
+/// THE HOUR — the retained `Time/Hour` document, read: which phase holds what.
+pub mod the_hour;

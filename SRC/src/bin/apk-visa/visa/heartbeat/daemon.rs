@@ -129,7 +129,11 @@ pub(crate) fn spawn_visa_heartbeat(
             // A scan is already talking to every instrument on the bench, and
             // GPIB gateways serve one link at a time. Probing across it would
             // contend for the resource the scan is mid-way through using.
-            if scanning.load(std::sync::atomic::Ordering::Relaxed) {
+            // THE HOUR holds probes too: through the boom and reconnect (the
+            // write daemon re-identifies everything itself) and while an
+            // instrument may be mid-`*TST?` — and a probe missed then must not
+            // count as a miss.
+            if scanning.load(std::sync::atomic::Ordering::Relaxed) || apkaudio_visa::the_hour::probes_held() {
                 continue;
             }
 

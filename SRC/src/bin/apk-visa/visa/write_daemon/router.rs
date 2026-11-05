@@ -26,6 +26,8 @@ pub(super) fn spawn(
 ) {
     std::thread::spawn(move || {
         let (clear, refresh, rescan) = (clear_topic(), refresh_topic(), rescan_topic());
+        // THE HOUR: the phase last put in force, so a cycle starts on the edge.
+        let mut hour_phase = apkaudio_visa::the_hour::Phase::Running;
         // A BROKER THAT IS AWAY IS WAITED OUT, NOT HAMMERED (RP-08). An `Err`
         // used to be dropped and the next `iter()` turn reconnected at once —
         // a hot loop for as long as the broker was down. `broker_backoff::step`
@@ -106,9 +108,31 @@ pub(super) fn spawn(
                     continue;
                 }
 
+                // THE HOUR (retained state, so a replay counts: a plugin that
+                // comes up mid-boom must know it is mid-boom). Empty = running.
+                if topic == apkaudio_visa::the_hour::TOPIC {
+                    let phase = apkaudio_visa::the_hour::ingest(&payload);
+                    if phase != hour_phase {
+                        super::the_hour::on_phase(&mqtt_client_sub, &topic_to_resource, &write_queue, phase);
+                    }
+                    hour_phase = phase;
+                    continue;
+                }
+
                 if payload.is_empty() { continue; }
 
                 if let Some(topic_prefix) = topic.strip_suffix("/Write") {
+                    // THE HOUR HOLDS EVERY WRITE through `boom` and
+                    // `reconnecting`: the bench is shut down. Bounced and
+                    // said, never queued for later — a command replayed after
+                    // the reconnect is a command nobody is waiting for.
+                    if apkaudio_visa::the_hour::writes_held() {
+                        let until = apkaudio_contracts::time::iso_from_unix_ms(apkaudio_visa::the_hour::until_ms());
+                        println!("   🕐 [VISA MQTT] the hour holds {topic_prefix} — bounced: {payload}");
+                        publish_reply(&mqtt_client_sub, topic_prefix, "", &payload,
+                                      Err(&format!("held: the hour — every instrument is shut down and reconnecting until {until}; send it again after")));
+                        continue;
+                    }
                     // An EMPTY resource is not a resource.
                     //
                     // Device prefixes are adopted from the retained tree at boot,

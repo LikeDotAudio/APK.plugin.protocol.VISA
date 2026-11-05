@@ -17,6 +17,10 @@ pub(super) use apkaudio_visa::bus_topics::refresh as refresh_topic;
 
 /// Everything the daemon subscribes to, asked again on every ConnAck: a clean
 /// session does not keep a subscription across a reconnect.
-pub(super) fn subscriptions() -> [String; 4] {
-    [apkaudio_visa::bus_topics::write_wildcard(), rescan_topic(), clear_topic(), refresh_topic()]
+///
+/// The fifth is THE HOUR's retained document (`apkaudio_visa::the_hour`):
+/// `boom`/`reconnecting` hold every write and run the shut-down and reconnect.
+pub(super) fn subscriptions() -> [String; 5] {
+    [apkaudio_visa::bus_topics::write_wildcard(), rescan_topic(), clear_topic(), refresh_topic(),
+     apkaudio_visa::the_hour::TOPIC.to_string()]
 }
