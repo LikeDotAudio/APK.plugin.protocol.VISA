@@ -178,7 +178,10 @@ pub fn probe_idn(resource: &str, s: &Settings) -> Value {
                     want_reply: true,
                     io_timeout: s.probe_io_timeout,
                     deadline,
-                    clear_on_failure: !explicit_device,
+                    // A gateway instrument too (gpib7,30,6): a failed exchange left
+                    // unread is the NEXT one's answer — the bench's 66104A answered a
+                    // scan's *IDN? with "+16" and was published as an unknown.
+                    clear_on_failure: true,
                 },
                 s,
             );
@@ -251,7 +254,7 @@ pub fn write_bytes_within(resource: &str, command: &str, io_timeout: Duration, s
     let want_reply = s.wants_reply(command);
     let deadline = Instant::now() + io_timeout + s.write_deadline_slack;
     match parse_resource(resource) {
-        Resource::Vxi11 { host, device, explicit_device } => {
+        Resource::Vxi11 { host, device, explicit_device: _ } => {
             let x = vxi11::Exchange {
                 host: &host,
                 device: &device,
@@ -259,7 +262,11 @@ pub fn write_bytes_within(resource: &str, command: &str, io_timeout: Duration, s
                 want_reply,
                 io_timeout,
                 deadline,
-                clear_on_failure: !explicit_device,
+                // EVERY failed exchange is cleared, behind a gateway too: GPIB's
+                // "forget what you were saying". Not clearing left a timed-out
+                // answer in a 66104A's buffer for the next query to read
+                // (2026-11-04: *IDN? answered "+16", a reading "6 answers to 1").
+                clear_on_failure: true,
             };
             match vxi11::exchange_bytes(&x, s) {
                 // A LOCK LEFT BY THE LAST FAILURE is not this command's fault.
