@@ -17,7 +17,7 @@ apkaudio-bench = { git = "https://github.com/LikeDotAudio/APK.lib.BENCH", tag = 
 # knownDevices.json, the *IDN? catalogue. It lives in INSTRUMENTS/_komand (one
 # copy, many readers); this crate wraps it so the plugin builds from its own
 # repository. Patched to the local folder inside the monorepo.
-apkaudio-known-devices = { git = "https://github.com/LikeDotAudio/APK.plugin.instruments.VISA", rev = "34510acc0332c816962adf7466f3dcb52867c763" }
+apkaudio-known-devices = { git = "https://github.com/LikeDotAudio/APK.plugin.instruments.VISA", rev = "321c93f032a09e730b55386496b836a86a46e359" }
 # The agent binary runs on a tokio runtime.
 tokio = { version = "1.35", features = ["full"] }
 # The runner every plugin container is built on: config, will, self test, api.
