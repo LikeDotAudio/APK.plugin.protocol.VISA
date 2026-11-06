@@ -77,6 +77,30 @@ fn run(write_queue: WriteQueue, mqtt_client_worker: rumqttc::Client,
     }
 }
 
+/// Does this payload reset the instrument — `*RST`, or the bare `RESET` an HP
+/// 3235 takes — so that what answers afterwards must be asked again?
+///
+/// BY COMMAND, NOT BY SUBSTRING. This used to be `contains("RESET")` over the
+/// whole payload, and a 54641D's `:TRIGger:SEQuence:RESet?` (a query: it reads
+/// a holdoff) matched. The capture recorder asks it every few seconds, so on
+/// 2026-11-06 every pass was followed at once by another clean-slate Rescan:
+/// every document demoted to stale at the start of each pass, the network units
+/// back within seconds, the four serial 34401As only at the END of the next
+/// serial hunt — and demoted again in the same instant. Never `connected 1`
+/// when the orchestrator read them, they never got a console. A query resets
+/// nothing, and a SCPI keyword that merely ends in RESet is a setting.
+fn is_hard_reset(payload: &str) -> bool {
+    payload.split(|c| c == ';' || c == '\n').any(|segment| {
+        let segment = segment.trim();
+        let header = segment.split_whitespace().next().unwrap_or("");
+        if header.is_empty() || header.contains('?') {
+            return false;
+        }
+        let header = header.trim_start_matches(':').to_ascii_uppercase();
+        header == "*RST" || header == "RESET"
+    })
+}
+
 /// The 🚩 line, said for every flagged exchange.
 fn say_flag(resource: &str, command: &str, flag: &serde_json::Value) {
     eprintln!("      🚩 [VISA RED FLAG] {} {} on {} — {} ms: {}", flag["kind"].as_str().unwrap_or("?"), command,
@@ -93,7 +117,7 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
             println!("   📡 [VISA MQTT] Executing on {} -> {}", resource_name, payload);
 
             // Hard Reset trigger: executing *RST / RESET explicitly requests an immediate re-discovery pass
-            if payload.contains("*RST") || payload.to_uppercase().contains("RESET") {
+            if is_hard_reset(&payload) {
                 println!("   🔥 [VISA MQTT] Hard Reset requested on {}. Triggering immediate re-discovery...", resource_name);
                 let _ = rescan_tx_worker.try_send(());
             }
@@ -261,5 +285,18 @@ mod tests {
         assert_eq!(q.0.lock().unwrap().len(), 1, "the second waits for the link, not run beside it");
         release(&q, &busy, &link);
         assert_eq!(take(&q, &busy).0 .2, "READ?");
+    }
+
+    #[test]
+    fn only_a_reset_command_asks_for_rediscovery() {
+        for reset in ["*RST", "*rst", "*RST;*CLS", "*CLS;*RST", ":SYST:ERR?;*RST", "RESET", "reset\n"] {
+            assert!(is_hard_reset(reset), "{reset:?}");
+        }
+        // The 54641D's holdoff query, asked every few seconds by the recorder:
+        // it set off a clean-slate Rescan after every pass (2026-11-06).
+        for not in [":TRIGGER:SEQuence:RESet?", ":TRIG:SEQ:RES 0.5", "*RST?", "*IDN?",
+                    ":TRIGGER:SEQuence:FIND?;:TRIGGER:SEQuence:RESet?", "SYST:PRES", ""] {
+            assert!(!is_hard_reset(not), "{not:?}");
+        }
     }
 }
