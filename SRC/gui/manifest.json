@@ -6,9 +6,18 @@
     "no_tree_means_the_bench": "Neither entry names a 'tree'. Both came off the VISA sweep, so both belong on the Instruments tab as well as on Device Consoles; a family that names 7_Device_Consoles is one the bench did not find."
   },
   "Serial_Port": {
-    "tab": "13_Serial"
+    "tab": "13_Serial",
+    "bim": {
+      "part": "protocol/serial-port",
+      "models": {
+        "serialport": "unidentified/serial-port"
+      }
+    }
   },
   "Unknown_Instrument": {
-    "tab": "14_Unknown"
+    "tab": "14_Unknown",
+    "bim": {
+      "part": "protocol/unknown-instrument"
+    }
   }
 }
