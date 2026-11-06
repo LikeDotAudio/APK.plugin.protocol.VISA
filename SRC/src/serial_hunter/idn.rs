@@ -64,6 +64,11 @@ pub(super) fn legible(raw: &[u8]) -> Option<Idn> {
     if clean.len() < 2 || printable * 2 < clean.len() {
         return None;
     }
+    // An error-queue reply ("+0,\"No error\"") answers some other question, never
+    // who the unit is (ROAD-3539). A bare number stays: a Keithley's U0X status word.
+    if crate::pyvisa_wrapper::is_error_queue_reply(&clean) {
+        return None;
+    }
     Some(Idn::parse(&clean))
 }
 
@@ -102,6 +107,8 @@ mod tests {
         // The wrong-baud signature: bytes arrive, none of them are characters.
         assert!(legible(&[0xFF, 0xFE, 0x00, 0x80, 0x81]).is_none());
         assert!(legible(b"").is_none());
+        assert!(legible(b"+0,\"No error\"\n").is_none());
+        assert!(legible(b"-113,\"Undefined header\"").is_none());
         assert!(legible(b"\r\n").is_none());
         assert!(legible(b"HEWLETT-PACKARD,34401A,0,11-5-3\r\n").is_some());
     }

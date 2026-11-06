@@ -204,6 +204,11 @@ pub fn probe_idn(resource: &str, s: &Settings) -> Value {
         Resource::Unsupported { reason } => Err(reason),
     };
     match answer {
+        // A reply that leads with an integer ("+0,\"No error\"", "-113,...", "+16") is
+        // an error-queue or reading answer left over from another exchange, never an
+        // identity: filed as one it becomes a device called "+0" (ROAD-3539).
+        Ok(idn) if crate::pyvisa_wrapper::error_code(&idn).is_some() =>
+            error_record(format!("not an identity: {:?} is a left-over error-queue or reading reply", idn.trim())),
         Ok(idn) if !idn.trim().is_empty() => idn_record(&idn),
         Ok(_) => error_record("empty *IDN? reply"),
         Err(why) => error_record(why),
@@ -573,6 +578,16 @@ mod tests {
         let r = idn_record("HP3235A");
         assert_eq!(r["manufacturer"], "HP3235A");
         assert_eq!(r["model"], "Unknown");
+    }
+
+    #[test]
+    fn an_error_queue_reply_is_never_an_identity() {
+        for reply in ["+0,\"No error\"", "-113,\"Undefined header\"", "-410,\"Query INTERRUPTED\"", "+16"] {
+            assert!(crate::pyvisa_wrapper::error_code(reply).is_some(), "{reply}");
+        }
+        assert!(crate::pyvisa_wrapper::error_code("HEWLETT-PACKARD,34401A,0,11-5-3").is_none());
+        assert!(crate::pyvisa_wrapper::is_error_queue_reply("+0,\"No error\""));
+        assert!(!crate::pyvisa_wrapper::is_error_queue_reply("196000000"));
     }
 
     #[test]

@@ -35,6 +35,14 @@ pub fn error_code(reply: &str) -> Option<i64> {
     reply.trim().split(',').next()?.trim().parse::<i64>().ok()
 }
 
+/// Is this the error queue's own shape, `<code>,"<message>"`? Stricter than
+/// [`error_code`]: a bare number (a Keithley status word, a reading) is not one.
+pub fn is_error_queue_reply(reply: &str) -> bool {
+    let mut it = reply.trim().splitn(2, ',');
+    let code = it.next().map(|c| c.trim().parse::<i64>().is_ok()).unwrap_or(false);
+    code && it.next().map(|m| m.trim_start().starts_with('"')).unwrap_or(false)
+}
+
 /// One check-in with a running instrument: its status byte, and everything
 /// sitting in its error queue.
 ///
