@@ -95,6 +95,8 @@ reads = [
     "error_drain_max",
     "error_query_timeout_ms",
     "failures_before_clear",
+    "silent_failures_before_hold",
+    "silent_hold_ms",
     "write_workers",
     "slow_command_ms",
     "slow_bulk_command_ms",

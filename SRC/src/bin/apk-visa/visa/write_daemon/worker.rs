@@ -16,6 +16,8 @@ use crate::visa::publish::publish_patch;
 type Busy = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
 /// Failures IN A ROW, per resource. Any success zeroes it.
 type Failures = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>;
+/// Units HELD — nothing answering, not even the error query — until when, per resource.
+type Held = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, std::time::Instant>>>;
 
 /// Instrument writes run on their OWN threads — see `queue` for why, and for
 /// what the queue drops before a job gets here.
@@ -33,10 +35,11 @@ pub(super) fn spawn(
 ) {
     let busy: Busy = Default::default();
     let failures: Failures = Default::default();
+    let held: Held = Default::default();
     for _ in 0..settings().write_workers.max(1) {
-        let (q, c, r, b, f) = (write_queue.clone(), mqtt_client_worker.clone(), rescan_tx_worker.clone(),
-                               busy.clone(), failures.clone());
-        std::thread::spawn(move || run(q, c, r, b, f));
+        let (q, c, r, b, f, h) = (write_queue.clone(), mqtt_client_worker.clone(), rescan_tx_worker.clone(),
+                                  busy.clone(), failures.clone(), held.clone());
+        std::thread::spawn(move || run(q, c, r, b, f, h));
     }
 }
 
@@ -69,12 +72,41 @@ fn release(write_queue: &WriteQueue, busy: &Busy, link: &str) {
 }
 
 fn run(write_queue: WriteQueue, mqtt_client_worker: rumqttc::Client,
-       rescan_tx_worker: tokio::sync::mpsc::Sender<()>, busy: Busy, failures: Failures) {
+       rescan_tx_worker: tokio::sync::mpsc::Sender<()>, busy: Busy, failures: Failures, held: Held) {
     loop {
         let (job, link) = take(&write_queue, &busy);
-        execute(job, &mqtt_client_worker, &rescan_tx_worker, &failures);
+        if let Some(why) = held_why(&held, &job.1, std::time::Instant::now()) {
+            // HELD: answered at once, the link never touched — it is shared.
+            publish_reply_with(&mqtt_client_worker, &job.0, &job.1, &job.2, Err(&why), &[("held", true.into())]);
+        } else {
+            execute(job, &mqtt_client_worker, &rescan_tx_worker, &failures, &held, &write_queue);
+        }
         release(&write_queue, &busy, &link);
     }
+}
+
+/// Why `resource` is held right now, or None (the hold is over: the next job is a real try).
+fn held_why(held: &Held, resource: &str, now: std::time::Instant) -> Option<String> {
+    let until = *held.lock().unwrap().get(resource)?;
+    (now < until).then(|| format!("held: {resource} is not answering anything (its error query neither) — \
+                                   not sent; tried again in {} s", (until - now).as_secs().max(1)))
+}
+
+/// THE UNIT IS SILENT — hold it, and answer every job already queued for it.
+///
+/// One exchange on a GPIB gateway at a time (one link key per host), and a dead
+/// address costs the command, the error query and the clear: ~15 s each on an
+/// E5810. The queue kept every one, so a 54641D that went quiet with 146 queries
+/// pending held the 4263A, the other 54641D and every unit on 44.44.44.222 for
+/// half an hour (2026-11-07). Unreachable is dead: its jobs get their answer now.
+fn hold(held: &Held, write_queue: &WriteQueue, resource: &str, now: std::time::Instant) -> Vec<super::queue::WriteJob> {
+    held.lock().unwrap().insert(resource.to_string(), now + settings().silent_hold);
+    let (lock, _) = &**write_queue;
+    let mut q = lock.lock().unwrap();
+    let (mine, rest): (std::collections::VecDeque<_>, std::collections::VecDeque<_>) =
+        q.drain(..).partition(|(_, r, _)| r == resource);
+    *q = rest;
+    mine.into_iter().collect()
 }
 
 /// Publish the unit's `activity` (busy / ready / standby) when it changed.
@@ -117,7 +149,8 @@ fn say_flag(resource: &str, command: &str, flag: &serde_json::Value) {
 
 /// One exchange: run it, time it, answer on `/Reply`, flag it when it failed or was slow.
 fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
-           rescan_tx_worker: &tokio::sync::mpsc::Sender<()>, failures: &Failures) {
+           rescan_tx_worker: &tokio::sync::mpsc::Sender<()>, failures: &Failures, held: &Held,
+           write_queue: &WriteQueue) {
     {
         {
             let (topic_prefix, resource_name, payload) = job;
@@ -193,6 +226,16 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
                     }
                     publish_reply_with(mqtt_client_worker, &topic_prefix, &resource_name, &payload,
                                        Err(&said), &fields);
+                    let limit = settings().silent_failures_before_hold;
+                    if d.queue.is_err() && !d.cleared && limit > 0 && in_row >= limit {
+                        let dropped = hold(held, write_queue, &resource_name, std::time::Instant::now());
+                        eprintln!("      ⛔ [VISA MQTT] {} held — {} failures in a row, nothing answering; {} queued job(s) answered, not sent",
+                                  resource_name, in_row, dropped.len());
+                        let why = held_why(held, &resource_name, std::time::Instant::now()).unwrap_or_default();
+                        for (t, r, p) in dropped {
+                            publish_reply_with(mqtt_client_worker, &t, &r, &p, Err(&why), &[("held", true.into())]);
+                        }
+                    }
                     // The same drained queue the heartbeat's check-in
                     // writes, on the same field, so the device's document
                     // says what its last refusal was.
@@ -208,6 +251,7 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
                 }
             };
             failures.lock().unwrap().remove(&resource_name);
+            held.lock().unwrap().remove(&resource_name);
             let mut fields = vec![elapsed_ms];
             if let Some(flag) = red_flag::assess(&payload, elapsed, None, settings()) {
                 say_flag(&resource_name, &payload, &flag);
@@ -291,6 +335,23 @@ mod tests {
         let (third, _) = take(&q, &busy);
         assert_eq!(third.1, "TCPIP::10.0.0.5::gpib0,22::INSTR");
         release(&q, &busy, &tty);
+    }
+
+    #[test]
+    fn a_held_unit_gives_up_its_queued_jobs_and_no_one_elses() {
+        let q = queue_of(&[("TCPIP::10.0.0.5::gpib0,16::INSTR", ":TRIG:EDGE:LEV?"),
+                           ("TCPIP::10.0.0.5::gpib0,11::INSTR", "*IDN?"),
+                           ("TCPIP::10.0.0.5::gpib0,16::INSTR", ":TRIG:EDGE:SLOP?")]);
+        let held: Held = Default::default();
+        let now = std::time::Instant::now();
+        let dropped = hold(&held, &q, "TCPIP::10.0.0.5::gpib0,16::INSTR", now);
+        assert_eq!(dropped.len(), 2);
+        let left: Vec<_> = q.0.lock().unwrap().iter().map(|j| j.1.clone()).collect();
+        assert_eq!(left, vec!["TCPIP::10.0.0.5::gpib0,11::INSTR".to_string()], "the LCR keeps its turn");
+        assert!(held_why(&held, "TCPIP::10.0.0.5::gpib0,16::INSTR", now).unwrap().starts_with("held:"));
+        assert!(held_why(&held, "TCPIP::10.0.0.5::gpib0,11::INSTR", now).is_none());
+        // the hold ends: the next job is a real try
+        assert!(held_why(&held, "TCPIP::10.0.0.5::gpib0,16::INSTR", now + settings().silent_hold).is_none());
     }
 
     #[test]

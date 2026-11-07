@@ -153,6 +153,10 @@ pub struct Settings {
     pub failures_before_clear: u32,
     /// What clears the instrument's status and error queue.
     pub clear_command: String,
+    /// Failures in a row, nothing answering (not even the error query), before a unit is held.
+    pub silent_failures_before_hold: u32,
+    /// How long a held unit's jobs are answered without touching its link.
+    pub silent_hold: Duration,
 
     // ── speed, and the red flag ─────────────────────────────────────────
     /// Links served at once by the write daemon (one command per link at a time).
@@ -243,6 +247,8 @@ impl Settings {
             error_query_timeout: r.ms("error_query_timeout_ms")?,
             failures_before_clear: r.number("failures_before_clear")?,
             clear_command: r.text("clear_command")?,
+            silent_failures_before_hold: r.number("silent_failures_before_hold")?,
+            silent_hold: r.ms("silent_hold_ms")?,
             write_workers: r.number("write_workers")?,
             slow_command: r.ms("slow_command_ms")?,
             slow_bulk_command: r.ms("slow_bulk_command_ms")?,
