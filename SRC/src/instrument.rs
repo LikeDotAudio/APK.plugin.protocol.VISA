@@ -396,6 +396,12 @@ fn socket_exchange_bytes(
     s: &Settings,
 ) -> Result<Vec<u8>, String> {
     let Some(_counted) = vxi11::InFlight::enter() else { return Err(Vxi11Error::Stopped.to_string()) };
+    // ONE EXCHANGE IN FLIGHT PER BOX, whoever asks (the golden rule): a socket
+    // exchange takes its host's turn as a VXI-11 one does — the box's output
+    // queue is one queue, whichever port reads it. Not strapped: the 250 ms
+    // pacing is the VXI-11 gateways'.
+    let unstrapped = vxi11::Strap { gap: Duration::ZERO, backoff: Duration::ZERO, backoff_max: Duration::ZERO };
+    let _turn = vxi11::HostTurn::take_strapped(host, deadline, unstrapped).map_err(|e| e.to_string())?;
     let addr = std::net::ToSocketAddrs::to_socket_addrs(&(host, port))
         .ok()
         .and_then(|mut a| a.next())
@@ -406,19 +412,40 @@ fn socket_exchange_bytes(
     }
     let mut stream = TcpStream::connect_timeout(&addr, wait).map_err(|e| e.to_string())?;
     let _ = stream.set_nodelay(true);
+    // FLUSH PENDING INPUT BEFORE WRITING. An answer that came after an earlier
+    // exchange gave up is still in the instrument's output queue, and a raw
+    // socket has no device clear: read away whatever is already waiting, so
+    // this question's read starts at this question's answer (ROAD-3610).
+    let stale = flush_pending(&mut stream, s.socket_flush.min(vxi11::remaining(deadline)));
+    if !stale.is_empty() {
+        eprintln!(
+            "      ⇄ [VISA] {host}:{port}: flushed a late answer before {command:?}: {:?}",
+            vxi11::decode_reply(&stale)
+        );
+    }
     let _ = stream.set_write_timeout(Some(vxi11::remaining(deadline).max(Duration::from_millis(1))));
     stream.write_all(format!("{command}\n").as_bytes()).map_err(|e| e.to_string())?;
     if !want_reply {
         return Ok(Vec::new());
     }
-    let mut until = (Instant::now() + io_timeout).min(deadline);
+    let asked = Instant::now();
+    let mut until = (asked + io_timeout).min(deadline);
+    let mut in_grace = false;
     let mut reply = Vec::new();
     let mut chunk = [0u8; 4096];
     loop {
         if vxi11::stopping() {
             return Err(Vxi11Error::Stopped.to_string());
         }
-        let left = vxi11::remaining(until);
+        let mut left = vxi11::remaining(until);
+        if left.is_zero() && !in_grace {
+            // READ TO THE TERMINATOR BEFORE GIVING UP. Hanging up now leaves a
+            // slow answer in the queue for the next connection to read as its
+            // own; a little longer reading takes it here, where it belongs.
+            in_grace = true;
+            until = (Instant::now() + s.late_answer_grace).min(deadline);
+            left = vxi11::remaining(until);
+        }
         if left.is_zero() {
             return Err(Vxi11Error::TimedOut.to_string());
         }
@@ -431,15 +458,40 @@ fn socket_exchange_bytes(
                     break;
                 }
                 // Still arriving: the timeout is inactivity, not size.
-                until = Instant::now() + io_timeout;
+                until = Instant::now() + if in_grace { s.late_answer_grace } else { io_timeout };
             }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
             Err(e) => return Err(e.to_string()),
         }
     }
+    if in_grace {
+        eprintln!(
+            "      🐢 [VISA] {host}:{port}: {command:?} answered {} ms after it was asked — past its {} ms timeout, read in the grace",
+            asked.elapsed().as_millis(),
+            io_timeout.as_millis()
+        );
+    }
     // An answered exchange is the evidence this agent is serving (ROAD-3478).
     apk_plugin_runner::loopback::packet_received();
     Ok(reply_bytes(reply))
+}
+
+/// Read and return whatever is already waiting on a fresh socket, until it
+/// has been quiet for `quiet` (nothing at all is the usual case: one short wait).
+fn flush_pending(stream: &mut TcpStream, quiet: Duration) -> Vec<u8> {
+    let mut stale = Vec::new();
+    if quiet.is_zero() {
+        return stale;
+    }
+    let mut chunk = [0u8; 4096];
+    let _ = stream.set_read_timeout(Some(quiet));
+    while let Ok(n) = stream.read(&mut chunk) {
+        if n == 0 {
+            break;
+        }
+        stale.extend_from_slice(&chunk[..n]);
+    }
+    stale
 }
 
 /// SCPI over a serial port, at the settings the hunter declared or
@@ -653,5 +705,98 @@ mod tests {
         let port = dead.local_addr().unwrap().port();
         drop(dead);
         assert!(read_error_queue(&format!("TCPIP::127.0.0.1::{port}::SOCKET"), &s).is_err());
+    }
+
+    /// A raw-socket instrument whose OUTPUT QUEUE outlives its connections:
+    /// `SLOW?` answers `slow` after it is asked (anything else at once), and an
+    /// answer goes to the connection open when it lands — or, none being open,
+    /// waits for the next one and is sent the moment it connects.
+    fn slow_socket_instrument(slow: Duration) -> u16 {
+        use std::collections::VecDeque;
+        use std::sync::{Arc, Mutex};
+        // 127.0.0.2: its own host's turn, so these slow exchanges never hold
+        // up the other loopback tests' (the turn is per host).
+        let listener = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        // (answers waiting, the open connection's number, or 0)
+        let state: Arc<Mutex<(VecDeque<Vec<u8>>, u32)>> = Arc::new(Mutex::new((VecDeque::new(), 0)));
+        std::thread::spawn(move || {
+            for (n, conn) in (1u32..).zip(listener.incoming()) {
+                let Ok(conn) = conn else { return };
+                state.lock().unwrap().1 = n;
+                let (reader_state, writer_state) = (state.clone(), state.clone());
+                let mut writer = conn.try_clone().unwrap();
+                std::thread::spawn(move || loop {
+                    {
+                        let mut st = writer_state.lock().unwrap();
+                        if st.1 != n {
+                            return;
+                        }
+                        if let Some(a) = st.0.pop_front() {
+                            let _ = writer.write_all(&a);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                });
+                std::thread::spawn(move || {
+                    let mut conn = conn;
+                    let mut line = Vec::new();
+                    let mut b = [0u8; 1];
+                    loop {
+                        match conn.read(&mut b) {
+                            Ok(1) => line.push(b[0]),
+                            _ => {
+                                let mut st = reader_state.lock().unwrap();
+                                if st.1 == n {
+                                    st.1 = 0;
+                                }
+                                return;
+                            }
+                        }
+                        if line.ends_with(b"\n") {
+                            let slow_one = line == b"SLOW?\n";
+                            let answer = if slow_one { b"SLOW-ANSWER\n".to_vec() } else { b"FAKE,33210A,MY0,1\n".to_vec() };
+                            let st = reader_state.clone();
+                            std::thread::spawn(move || {
+                                if slow_one {
+                                    std::thread::sleep(slow);
+                                }
+                                st.lock().unwrap().0.push_back(answer);
+                            });
+                            line.clear();
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    fn ask_socket(port: u16, command: &str, s: &Settings) -> Result<String, String> {
+        socket_exchange("127.0.0.2", port, command, true, Duration::from_millis(100), Instant::now() + Duration::from_secs(3), s)
+    }
+
+    /// ROAD-3610, a slow answer: the read that timed out keeps reading for
+    /// `late_answer_grace`, so the answer is taken by the question that asked
+    /// for it — never left for the next connection.
+    #[test]
+    fn a_socket_query_answered_late_is_read_by_the_one_that_asked() {
+        let port = slow_socket_instrument(Duration::from_millis(300));
+        let s = Settings::from_layers(crate::settings::CONFIG_INI, "[visa]\nlate_answer_grace_ms = 600\n").unwrap();
+        assert_eq!(ask_socket(port, "SLOW?", &s).unwrap(), "SLOW-ANSWER");
+        assert_eq!(ask_socket(port, "*IDN?", &s).unwrap(), "FAKE,33210A,MY0,1");
+    }
+
+    /// ROAD-3610, an answer later still: past the grace too, it lands in the
+    /// instrument's queue and arrives on the NEXT connection — which flushes
+    /// it before writing, so `*IDN?` reads the identity, not `SLOW-ANSWER`.
+    #[test]
+    fn an_answer_left_in_the_queue_is_flushed_before_the_next_socket_question() {
+        let port = slow_socket_instrument(Duration::from_millis(300));
+        let s = Settings::from_layers(crate::settings::CONFIG_INI, "[visa]\nlate_answer_grace_ms = 50\n").unwrap();
+        assert!(ask_socket(port, "SLOW?", &s).is_err());
+        std::thread::sleep(Duration::from_millis(400)); // landed, nobody connected: queued
+        assert_eq!(ask_socket(port, "*IDN?", &s).unwrap(), "FAKE,33210A,MY0,1", "the late answer was taken as this one's");
+        assert_eq!(ask_socket(port, "*IDN?", &s).unwrap(), "FAKE,33210A,MY0,1");
     }
 }

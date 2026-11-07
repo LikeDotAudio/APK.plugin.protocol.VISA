@@ -50,6 +50,10 @@ pub struct Settings {
     pub destroy_timeout: Duration,
     /// How often a blocked read looks up to see whether the process is stopping.
     pub stop_poll: Duration,
+    /// How much longer a timed-out socket query reads for its late answer.
+    pub late_answer_grace: Duration,
+    /// How long a socket exchange reads away what is already waiting before it writes.
+    pub socket_flush: Duration,
     /// Quiet time a VXI-11 host gets after every exchange, whoever asked.
     pub host_min_gap: Duration,
     /// First hold on a host after it failed an exchange; doubles per failure in a row.
@@ -194,6 +198,8 @@ impl Settings {
             link_lock_timeout_cap: r.ms("link_lock_timeout_cap_ms")?,
             destroy_timeout: r.ms("destroy_timeout_ms")?,
             stop_poll: r.ms("stop_poll_ms")?,
+            late_answer_grace: r.ms("late_answer_grace_ms")?,
+            socket_flush: r.ms("socket_flush_ms")?,
             host_min_gap: r.ms("host_min_gap_ms")?,
             host_backoff: r.ms("host_backoff_ms")?,
             host_backoff_max: r.ms("host_backoff_max_ms")?,

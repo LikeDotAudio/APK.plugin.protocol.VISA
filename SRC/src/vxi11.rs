@@ -771,6 +771,18 @@ fn exchange_on_turn(x: &Exchange<'_>, s: &Settings) -> Result<Vec<u8>, Vxi11Erro
     let mut channel = Channel::open(x.host, x.deadline, s)?;
     let wait = x.io_timeout + s.gateway_margin;
     let link = channel.create_link(x.device, x.io_timeout.min(s.link_lock_timeout_cap), wait)?;
+    let owing = owed_key(&channel, x.device);
+
+    // AN ANSWER OWED FROM BEFORE is cleared before this question is written:
+    // a query that answered after its read gave up (and after the clear that
+    // followed) left that answer in the instrument's output queue, and this
+    // read would take it as its own (ROAD-3610).
+    if x.clear_on_failure && owes(&owing) {
+        match channel.device_clear(link, x.io_timeout.min(s.destroy_timeout), s.destroy_timeout) {
+            Ok(()) => forgive(&owing),
+            Err(why) => eprintln!("      ⚠️ [VISA] {}/{}: clear before writing failed ({why}) — a late answer may still be queued", x.host, x.device),
+        }
+    }
 
     let outcome = (|| {
         let mut data = x.command.as_bytes().to_vec();
@@ -787,9 +799,45 @@ fn exchange_on_turn(x: &Exchange<'_>, s: &Settings) -> Result<Vec<u8>, Vxi11Erro
         // is how GPIB says "forget what you were saying", and it is what keeps
         // ONE bad query from taking the next several down with it.
         let _ = channel.device_clear(link, x.io_timeout.min(s.destroy_timeout), s.destroy_timeout);
+        // The clear forgets what was queued NOW. A query still being worked on
+        // (a self-test, a slow measurement) answers after it, so a failed
+        // query leaves the instrument owing an answer until the next exchange
+        // on it has cleared again.
+        if x.want_reply {
+            owe(&owing);
+        }
     }
     let _ = channel.destroy_link(link, s.destroy_timeout);
     outcome
+}
+
+// ── answers owed: a failed query's answer may still land ──────────────────
+
+fn owed() -> &'static Mutex<std::collections::HashSet<String>> {
+    static OWED: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+    OWED.get_or_init(Default::default)
+}
+
+/// The instrument a channel's link reaches: its DEVICE_CORE address and the
+/// device on it (a gateway's GPIB addresses each have their own queue).
+fn owed_key(channel: &Channel, device: &str) -> String {
+    let at = channel.stream.peer_addr().map(|a| a.to_string()).unwrap_or_default();
+    format!("{at}/{}", device.to_ascii_lowercase())
+}
+
+/// A query on this instrument gave up before its answer: the next exchange clears first.
+pub fn owe(key: &str) {
+    owed().lock().unwrap().insert(key.to_string());
+}
+
+/// Does this instrument still owe a late answer?
+pub fn owes(key: &str) -> bool {
+    owed().lock().unwrap().contains(key)
+}
+
+/// The owed answer is gone (the instrument was cleared, or its answer read).
+pub fn forgive(key: &str) {
+    owed().lock().unwrap().remove(key);
 }
 
 /// Reply bytes as text: invalid UTF-8 DROPPED (as the Python client's

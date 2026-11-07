@@ -44,6 +44,8 @@ reads = [
     "link_lock_timeout_cap_ms",
     "destroy_timeout_ms",
     "stop_poll_ms",
+    "late_answer_grace_ms",
+    "socket_flush_ms",
     "host_min_gap_ms",
     "host_backoff_ms",
     "host_backoff_max_ms",

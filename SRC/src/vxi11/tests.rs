@@ -382,3 +382,114 @@ fn the_backoff_doubles_up_to_its_ceiling() {
     assert_eq!(strap.quiet(6), Duration::from_secs(60));
     assert_eq!(strap.quiet(40), Duration::from_secs(60));
 }
+
+/// An instrument with an OUTPUT QUEUE that outlives its links, on loopback:
+/// every connection shares it, a query's answer lands in it `slow` after the
+/// write when the query is `SLOW?` (at once otherwise), a read waits its
+/// io_timeout for an answer and says error 15 when none came, and
+/// device_clear empties the queue as it stands. Every procedure is logged.
+fn fake_instrument(slow: Duration) -> (u16, Arc<Mutex<Vec<u32>>>) {
+    use std::collections::VecDeque;
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let queue: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
+    let seen = log.clone();
+    std::thread::spawn(move || {
+        for conn in listener.incoming() {
+            let Ok(mut conn) = conn else { return };
+            let (seen, queue) = (seen.clone(), queue.clone());
+            std::thread::spawn(move || loop {
+                let mut mark = [0u8; 4];
+                if conn.read_exact(&mut mark).is_err() {
+                    return;
+                }
+                let mut body = vec![0u8; (u32::from_be_bytes(mark) & FRAGMENT_LENGTH) as usize];
+                if conn.read_exact(&mut body).is_err() {
+                    return;
+                }
+                let word = |i: usize| u32::from_be_bytes(body[i * 4..i * 4 + 4].try_into().unwrap());
+                let (xid, proc_) = (word(0), word(5));
+                seen.lock().unwrap().push(proc_);
+                let mut args = XdrReader::new(&body[40..]);
+                let r = match proc_ {
+                    CREATE_LINK => ok_link(),
+                    DEVICE_WRITE => {
+                        let _ = (args.i32(), args.u32(), args.u32(), args.u32());
+                        let data = args.opaque().unwrap().to_vec();
+                        let answer = if data == b"SLOW?\n" { b"SLOW-ANSWER\n".to_vec() } else { b"FAKE,33210A,MY0,1\n".to_vec() };
+                        if data == b"SLOW?\n" {
+                            let queue = queue.clone();
+                            std::thread::spawn(move || {
+                                std::thread::sleep(slow);
+                                queue.lock().unwrap().push_back(answer);
+                            });
+                        } else {
+                            queue.lock().unwrap().push_back(answer);
+                        }
+                        ok_write(data.len() as u32)
+                    }
+                    DEVICE_READ => {
+                        let _ = (args.i32(), args.u32());
+                        let io = Duration::from_millis(args.u32().unwrap() as u64);
+                        let until = Instant::now() + io;
+                        loop {
+                            if let Some(a) = queue.lock().unwrap().pop_front() {
+                                break read_reply(REASON_END, &a);
+                            }
+                            if Instant::now() >= until {
+                                break XdrWriter::new().i32(error_code::IO_TIMEOUT).u32(0).opaque(b"").bytes();
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
+                        }
+                    }
+                    DEVICE_CLEAR => {
+                        queue.lock().unwrap().clear();
+                        ok_error()
+                    }
+                    _ => ok_error(),
+                };
+                if conn.write_all(&record(&reply(xid, &r))).is_err() {
+                    return;
+                }
+            });
+        }
+    });
+    (port, log)
+}
+
+/// ROAD-3610, STAGED. A query answers after its read gave up (error 15) and
+/// after the clear that followed it, so its answer sits in the instrument's
+/// output queue. The next question on that instrument must not read it: a
+/// failed query leaves the instrument OWING an answer, and the next exchange
+/// clears it before it writes. (The 33210A, 2026-11-06: *IDN? → +0, then 1,
+/// then the identity.)
+#[test]
+fn an_answer_that_lands_after_its_read_gave_up_is_never_the_next_questions() {
+    let (port, log) = fake_instrument(Duration::from_millis(300));
+    let s = settings(&format!(
+        "vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\ngateway_margin_ms = 200\ndestroy_timeout_ms = 500\n"
+    ));
+    let ask = |command: &str| {
+        exchange(
+            &Exchange {
+                host: "127.0.0.1",
+                device: "inst0",
+                command,
+                want_reply: true,
+                io_timeout: Duration::from_millis(100),
+                deadline: Instant::now() + Duration::from_secs(2),
+                clear_on_failure: true,
+            },
+            &s,
+        )
+    };
+    let slow = ask("SLOW?").unwrap_err();
+    assert!(slow.is_timeout(), "{slow}");
+    std::thread::sleep(Duration::from_millis(400)); // the late answer is in the queue now
+    assert_eq!(ask("*IDN?").unwrap(), "FAKE,33210A,MY0,1", "the late answer was taken as this one's");
+    // Owed once, cleared once: the exchange after is plain again.
+    let before = log.lock().unwrap().len();
+    assert_eq!(ask("*IDN?").unwrap(), "FAKE,33210A,MY0,1");
+    assert_eq!(log.lock().unwrap()[before..], [CREATE_LINK, DEVICE_WRITE, DEVICE_READ, DESTROY_LINK]);
+}
