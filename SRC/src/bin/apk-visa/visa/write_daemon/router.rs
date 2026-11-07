@@ -7,7 +7,7 @@ use apkaudio_bench::trigger::is_truthy as is_truthy_trigger;
 
 use super::queue::{enqueue, WriteQueue};
 use super::refresh::refresh_serial;
-use super::reply::publish_reply;
+use super::reply::publish_reply_from_reader;
 use super::topics::{clear_topic, refresh_topic, rescan_topic, subscriptions};
 use crate::visa::harvest::harvest_retained_device_prefixes;
 use crate::visa::publish::wipe_device;
@@ -129,8 +129,8 @@ pub(super) fn spawn(
                     if apkaudio_visa::the_hour::writes_held() {
                         let until = apkaudio_contracts::time::iso_from_unix_ms(apkaudio_visa::the_hour::until_ms());
                         println!("   🕐 [VISA MQTT] the hour holds {topic_prefix} — bounced: {payload}");
-                        publish_reply(&mqtt_client_sub, topic_prefix, "", &payload,
-                                      Err(&format!("held: the hour — every instrument is shut down and reconnecting until {until}; send it again after")));
+                        publish_reply_from_reader(&mqtt_client_sub, topic_prefix, &payload,
+                                      &format!("held: the hour — every instrument is shut down and reconnecting until {until}; send it again after"));
                         continue;
                     }
                     // An EMPTY resource is not a resource.
@@ -156,8 +156,8 @@ pub(super) fn spawn(
                     if resource.is_none() {
                         println!("   ↩️  [VISA MQTT] no connected resource for {topic_prefix} — bounced: {payload}");
                         // Said, not just logged: whoever sent it is waiting.
-                        publish_reply(&mqtt_client_sub, topic_prefix, "", &payload,
-                                      Err("bounced: no connected resource for this device right now"));
+                        publish_reply_from_reader(&mqtt_client_sub, topic_prefix, &payload,
+                                      "bounced: no connected resource for this device right now");
                     }
                     if let Some(resource_name) = resource {
                         // Hand off and go straight back to reading the socket —

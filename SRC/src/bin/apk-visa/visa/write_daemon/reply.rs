@@ -20,6 +20,40 @@ pub(super) fn publish_reply(client: &rumqttc::Client, topic_prefix: &str, resour
 /// diagnosis (`instrument_errors`, `failures_in_row`, `cleared`).
 pub(super) fn publish_reply_with(client: &rumqttc::Client, topic_prefix: &str, resource: &str, command: &str,
                       outcome: Result<Answer<'_>, &str>, extra: &[(&str, serde_json::Value)]) {
+    let (topic, bytes) = reply_message(topic_prefix, resource, command, outcome, extra);
+    // A refused publish is counted, not discarded (ROAD-3478).
+    apk_plugin_runner::loopback::published(
+        client.publish(topic, rumqttc::QoS::AtLeastOnce, false, bytes).is_ok());
+}
+
+/// [`publish_reply`] FROM THE READER THREAD — the one driving the client's
+/// `Connection`, the only thing that empties its queue of 10.
+///
+/// A blocking `publish` there is a deadlock, not a wait: on 2026-11-07 the
+/// recorder's first round after a restart wrote 13 units with no connected
+/// resource in one burst, each bounce's `/Reply` was a blocking send from this
+/// thread, the eleventh found the queue full, and the daemon never read the
+/// socket again — every `/Write` after that (a 33210A's GUI certificate, every
+/// *IDN?) went unanswered until the container was restarted. So: `try_publish`,
+/// and a full queue hands the blocking send to a thread of its own. The reply
+/// is never dropped — whoever sent the write is waiting for it.
+pub(super) fn publish_reply_from_reader(client: &rumqttc::Client, topic_prefix: &str, command: &str, why: &str) {
+    let (topic, bytes) = reply_message(topic_prefix, "", command, Err(why), &[]);
+    match client.try_publish(topic.clone(), rumqttc::QoS::AtLeastOnce, false, bytes.clone()) {
+        Ok(()) => { apk_plugin_runner::loopback::published(true); }
+        Err(_full_or_gone) => {
+            let client = client.clone();
+            std::thread::spawn(move || {
+                apk_plugin_runner::loopback::published(
+                    client.publish(topic, rumqttc::QoS::AtLeastOnce, false, bytes).is_ok());
+            });
+        }
+    }
+}
+
+/// The `/Reply` topic and envelope for one exchange's outcome.
+fn reply_message(topic_prefix: &str, resource: &str, command: &str,
+                 outcome: Result<Answer<'_>, &str>, extra: &[(&str, serde_json::Value)]) -> (String, Vec<u8>) {
     let mut envelope = serde_json::json!({ "command": command, "resource": resource });
     for (k, v) in extra {
         envelope[*k] = v.clone();
@@ -41,10 +75,7 @@ pub(super) fn publish_reply_with(client: &rumqttc::Client, topic_prefix: &str, r
     }
     // The leaf is the contract's, the one KOMAND's `visa_reply_wildcard()` hears.
     let leaf = apkaudio_contracts::topics::DEVICE_REPLY_LEAF;
-    // A refused publish is counted, not discarded (ROAD-3478).
-    apk_plugin_runner::loopback::published(
-        client.publish(format!("{topic_prefix}/{leaf}"), rumqttc::QoS::AtLeastOnce, false,
-                       envelope.to_string().into_bytes()).is_ok());
+    (format!("{topic_prefix}/{leaf}"), envelope.to_string().into_bytes())
 }
 
 /// The payload length a definite-length block's header declares.
