@@ -11,9 +11,18 @@ use super::red_flag;
 use super::reply::{publish_reply_with, Answer};
 use crate::visa::publish::publish_patch;
 
-/// Links busy right now. Read and changed ONLY while the queue's lock is held,
-/// so "take the oldest job whose link is free" is one atomic step.
-type Busy = std::sync::Arc<std::sync::Mutex<std::collections::HashSet<String>>>;
+/// Links busy right now, and when each unit last had its turn. Read and changed
+/// ONLY while the queue's lock is held, so "take the next job whose link is free"
+/// is one atomic step.
+type Busy = std::sync::Arc<std::sync::Mutex<Links>>;
+
+#[derive(Default)]
+struct Links {
+    busy: std::collections::HashSet<String>,
+    /// resource -> the turn it was last served on (a counter, not a clock).
+    served: std::collections::HashMap<String, u64>,
+    turn: u64,
+}
 /// Failures IN A ROW, per resource. Any success zeroes it.
 type Failures = std::sync::Arc<std::sync::Mutex<std::collections::HashMap<String, u32>>>;
 /// Units HELD — nothing answering, not even the error query — until when, per resource.
@@ -43,19 +52,34 @@ pub(super) fn spawn(
     }
 }
 
-/// Take the oldest queued job whose link is free, marking the link busy.
+/// Take the next queued job whose link is free, marking the link busy.
 /// Blocks until there is one.
+///
+/// TURNS, NOT ARRIVAL, BETWEEN UNITS ON ONE LINK. Every address behind a GPIB
+/// gateway shares its one link, and arrival order let whoever queued most go
+/// first for as long as their queue lasted: the recorder's walk of a 54641D's
+/// few hundred queries (~0.26 s each) held module 730-5 of the 66000A frame on
+/// the same E5810 past the certify page's 15 s, and a `*IDN?` the unit never
+/// heard was called "hung — disconnected" (2026-11-07). So among the jobs whose
+/// link is free, the unit served LONGEST AGO goes next (never served = first);
+/// within one unit, arrival order is kept exactly. One exchange per link, as before.
 fn take(write_queue: &WriteQueue, busy: &Busy) -> (super::queue::WriteJob, String) {
     let (lock, cvar) = &**write_queue;
     let mut q = lock.lock().unwrap();
     loop {
         {
-            let mut busy = busy.lock().unwrap();
-            let free = q.iter().position(|(_, resource, _)| !busy.contains(&apkaudio_visa::instrument::link_key(resource)));
-            if let Some(i) = free {
+            let mut links = busy.lock().unwrap();
+            let next = q.iter().enumerate()
+                .filter(|(_, (_, resource, _))| !links.busy.contains(&apkaudio_visa::instrument::link_key(resource)))
+                .min_by_key(|(i, (_, resource, _))| (links.served.get(resource).copied().unwrap_or(0), *i))
+                .map(|(i, _)| i);
+            if let Some(i) = next {
                 let job = q.remove(i).expect("position is in range");
                 let link = apkaudio_visa::instrument::link_key(&job.1);
-                busy.insert(link.clone());
+                links.busy.insert(link.clone());
+                links.turn += 1;
+                let turn = links.turn;
+                links.served.insert(job.1.clone(), turn);
                 return (job, link);
             }
         }
@@ -67,7 +91,7 @@ fn take(write_queue: &WriteQueue, busy: &Busy) -> (super::queue::WriteJob, Strin
 fn release(write_queue: &WriteQueue, busy: &Busy, link: &str) {
     let (lock, cvar) = &**write_queue;
     let _q = lock.lock().unwrap();
-    busy.lock().unwrap().remove(link);
+    busy.lock().unwrap().busy.remove(link);
     cvar.notify_all();
 }
 
@@ -363,6 +387,24 @@ mod tests {
         assert_eq!(q.0.lock().unwrap().len(), 1, "the second waits for the link, not run beside it");
         release(&q, &busy, &link);
         assert_eq!(take(&q, &busy).0 .2, "READ?");
+    }
+
+    #[test]
+    fn units_on_one_gateway_take_turns_and_each_keeps_its_order() {
+        // The recorder's walk of the scope queued first; the frame module's *IDN? after it.
+        let scope = "TCPIP::10.0.0.5::gpib0,6::INSTR";
+        let module = "TCPIP::10.0.0.5::gpib0,30,5::INSTR";
+        let q = queue_of(&[(scope, ":TRIG:A?"), (scope, ":TRIG:B?"), (scope, ":TRIG:C?"),
+                           (module, "*IDN?"), (module, "*TST?")]);
+        let busy: Busy = Default::default();
+        let mut order = Vec::new();
+        while !q.0.lock().unwrap().is_empty() {
+            let (job, link) = take(&q, &busy);
+            order.push(job.2);
+            release(&q, &busy, &link);
+        }
+        assert_eq!(order, vec![":TRIG:A?", "*IDN?", ":TRIG:B?", "*TST?", ":TRIG:C?"],
+                   "the module waits one scope exchange, not the whole walk");
     }
 
     #[test]
