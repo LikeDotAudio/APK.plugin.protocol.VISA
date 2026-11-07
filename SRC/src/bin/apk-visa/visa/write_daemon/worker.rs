@@ -77,6 +77,14 @@ fn run(write_queue: WriteQueue, mqtt_client_worker: rumqttc::Client,
     }
 }
 
+/// Publish the unit's `activity` (busy / ready / standby) when it changed.
+pub(crate) fn say_activity(client: &rumqttc::Client, topic_prefix: &str, resource: &str) {
+    let clocks = apkaudio_visa::activity::Clocks::of(settings());
+    if let Some(state) = apkaudio_visa::activity::changed(resource, clocks) {
+        publish_patch(client, topic_prefix, &[("activity", state.as_str().into())]);
+    }
+}
+
 /// Does this payload reset the instrument — `*RST`, or the bare `RESET` an HP
 /// 3235 takes — so that what answers afterwards must be asked again?
 ///
@@ -133,9 +141,18 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
             // could not tell "still working" from "gave up" and had to put
             // a clock on it. Now the one who asked blocks on its answer and
             // the answer always comes: the reply, or the error that ended it.
+            // A REAL TRANSACTION: the unit is busy for its length, and an
+            // answer leaves it at the ready (apkaudio_visa::activity).
+            let mut on = apkaudio_visa::activity::busy(&resource_name);
+            say_activity(mqtt_client_worker, &topic_prefix, &resource_name);
             let started = std::time::Instant::now();
             let result = apkaudio_visa::instrument::write_bytes(&resource_name, &payload, settings());
             let elapsed = started.elapsed();
+            if result.is_ok() {
+                on.answered();
+            }
+            drop(on);
+            say_activity(mqtt_client_worker, &topic_prefix, &resource_name);
             let elapsed_ms = ("elapsed_ms", serde_json::json!(elapsed.as_millis() as u64));
             let raw = match result {
                 Ok(raw) => raw,

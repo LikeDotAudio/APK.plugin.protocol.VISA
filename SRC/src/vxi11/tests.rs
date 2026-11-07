@@ -11,7 +11,7 @@ use std::net::{TcpListener, UdpSocket};
 use std::sync::{Arc, Mutex};
 
 fn settings(extra: &str) -> Settings {
-    Settings::from_layers(crate::settings::CONFIG_INI, &format!("[visa]\n{extra}")).unwrap()
+    Settings::from_layers(crate::settings::CONFIG_INI, &format!("[visa]\nhost_min_gap_ms = 0\nhost_backoff_ms = 0\nhost_backoff_max_ms = 0\n{extra}")).unwrap()
 }
 
 // ── XDR ────────────────────────────────────────────────────────────────────
@@ -350,4 +350,35 @@ fn one_exchange_per_gateway_a_second_asker_waits_its_turn_never_past_its_deadlin
     let next = HostTurn::take("turn-test.gateway", Instant::now() + Duration::from_secs(2));
     assert!(next.is_ok());
     releaser.join().unwrap();
+}
+
+#[test]
+fn the_strap_spaces_exchanges_on_one_host_and_backs_off_after_failures() {
+    let strap = Strap { gap: Duration::from_millis(120), backoff: Duration::from_millis(300), backoff_max: Duration::from_millis(500) };
+    let far = || Instant::now() + Duration::from_secs(3);
+    drop(HostTurn::take_strapped("strap-test.gateway", far(), strap).expect("free"));
+    let t0 = Instant::now();
+    let mut second = HostTurn::take_strapped("strap-test.gateway", far(), strap).expect("after the gap");
+    assert!(t0.elapsed() >= Duration::from_millis(100), "the gap is kept: {:?}", t0.elapsed());
+    // a failure: the next asker waits the backoff, and one whose deadline falls inside it gives up at once
+    second.failed();
+    drop(second);
+    let t1 = Instant::now();
+    let short = HostTurn::take_strapped("strap-test.gateway", Instant::now() + Duration::from_millis(100), strap);
+    assert!(matches!(short, Err(Vxi11Error::TimedOut)));
+    assert!(t1.elapsed() < Duration::from_millis(50), "no point waiting past the deadline");
+    let third = HostTurn::take_strapped("strap-test.gateway", far(), strap).expect("after the backoff");
+    assert!(t1.elapsed() >= Duration::from_millis(280), "backoff kept: {:?}", t1.elapsed());
+    drop(third); // a success resets it to the gap
+}
+
+#[test]
+fn the_backoff_doubles_up_to_its_ceiling() {
+    let strap = Strap { gap: Duration::from_millis(250), backoff: Duration::from_secs(2), backoff_max: Duration::from_secs(60) };
+    assert_eq!(strap.quiet(0), Duration::from_millis(250));
+    assert_eq!(strap.quiet(1), Duration::from_secs(2));
+    assert_eq!(strap.quiet(2), Duration::from_secs(4));
+    assert_eq!(strap.quiet(5), Duration::from_secs(32));
+    assert_eq!(strap.quiet(6), Duration::from_secs(60));
+    assert_eq!(strap.quiet(40), Duration::from_secs(60));
 }

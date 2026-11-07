@@ -50,6 +50,18 @@ pub struct Settings {
     pub destroy_timeout: Duration,
     /// How often a blocked read looks up to see whether the process is stopping.
     pub stop_poll: Duration,
+    /// Quiet time a VXI-11 host gets after every exchange, whoever asked.
+    pub host_min_gap: Duration,
+    /// First hold on a host after it failed an exchange; doubles per failure in a row.
+    pub host_backoff: Duration,
+    /// Ceiling of that doubling hold.
+    pub host_backoff_max: Duration,
+    /// A real answer vouches for its unit this long: assumed at the ready.
+    pub activity_ready: Duration,
+    /// Nothing real for this long: the unit is in standby.
+    pub activity_standby: Duration,
+    /// A unit in standby is woken (one heartbeat probe) this often.
+    pub activity_wake: Duration,
     /// `requestSize` of one `device_read`.
     pub read_request_bytes: u32,
     /// UDP port of the ONC-RPC portmapper.
@@ -178,6 +190,12 @@ impl Settings {
             link_lock_timeout_cap: r.ms("link_lock_timeout_cap_ms")?,
             destroy_timeout: r.ms("destroy_timeout_ms")?,
             stop_poll: r.ms("stop_poll_ms")?,
+            host_min_gap: r.ms("host_min_gap_ms")?,
+            host_backoff: r.ms("host_backoff_ms")?,
+            host_backoff_max: r.ms("host_backoff_max_ms")?,
+            activity_ready: r.ms("activity_ready_ms")?,
+            activity_standby: r.ms("activity_standby_ms")?,
+            activity_wake: r.ms("activity_wake_ms")?,
             read_request_bytes: r.number("read_request_bytes")?,
             portmapper_port: r.number("portmapper_port")?,
             portmapper_timeout: r.ms("portmapper_timeout_ms")?,

@@ -13,6 +13,7 @@ mod router;
 mod the_hour;
 mod topics;
 mod worker;
+pub(crate) use worker::say_activity;
 
 use apkaudio_visa::settings::settings;
 

@@ -23,6 +23,7 @@ pub mod declarations;
 // The native VXI-11 client and the one-question exchange over it (or a raw
 // SCPI socket, or a serial port) — what the `python3 -c` probe and write were.
 pub mod vxi11;
+pub mod activity;
 pub mod instrument;
 pub mod mdns_zeroconf;
 pub mod usb_enumerator;

@@ -105,7 +105,7 @@ services:
       APK_ASSET_TAGS: ${APK_ASSET_TAGS:-}
       # Skip the first sweep and come up on what the bus already holds.
       APK_VISA_NO_SCAN: ${APK_VISA_NO_SCAN:-}
-      APKAUDIO_VISA_SCAN_INTERVAL_SECS: ${APKAUDIO_VISA_SCAN_INTERVAL_SECS:-30}
+      APKAUDIO_VISA_SCAN_INTERVAL_SECS: ${APKAUDIO_VISA_SCAN_INTERVAL_SECS:-0}   # 0 = discover once (boot + Rescan)
 
 volumes:
   # LOGGER STORAGE — owned by DATABASE.volume.Log-STORAGE, which binds it onto

@@ -169,11 +169,37 @@ pub(crate) fn spawn_visa_heartbeat(
                 }
             }
 
-            let (prefix, resource) = devices[cursor % devices.len()].clone();
-            cursor = cursor.wrapping_add(1);
+            // STANDBY is said when it falls due (a unit nobody has used for
+            // activity_standby_ms); busy and ready are said by the write daemon.
+            for (prefix, resource) in &devices {
+                crate::visa::write_daemon::say_activity(&client, prefix, resource);
+            }
+
+            // ONLY A UNIT DUE A WAKE IS ASKED (owner, 2026-11-06): never one a
+            // real transaction is on, never one a real answer vouched for in
+            // the last activity_ready_ms; a unit in standby once per
+            // activity_wake_ms. The rotation moves to the next unit that is
+            // due. The trust window still rules: a unit whose last proof is a
+            // proof period old is asked at its next idle moment, so one used
+            // all day does not go stale for being used.
+            let clocks = apkaudio_visa::activity::Clocks::of(apkaudio_visa::settings::settings());
+            let proof_due = |prefix: &str| {
+                device_doc::get(prefix)
+                    .map(|doc| device_doc::text(&doc, VERIFIED_AT).parse::<u64>().unwrap_or(0))
+                    .is_none_or(|at| now.saturating_sub(at) >= proof_period().as_secs())
+            };
+            let pick = (0..devices.len()).map(|i| (cursor + i) % devices.len()).find(|&i| {
+                let (prefix, resource) = &devices[i];
+                let idle = apkaudio_visa::activity::state(resource, clocks) != apkaudio_visa::activity::State::Busy;
+                apkaudio_visa::activity::due_wake(resource, clocks) || (idle && proof_due(prefix))
+            });
+            let Some(i) = pick else { continue };
+            let (prefix, resource) = devices[i].clone();
+            cursor = i.wrapping_add(1);
             if resource.trim().is_empty() {
                 continue;
             }
+            apkaudio_visa::activity::woke(&resource);
 
             // A declared listen-only instrument answers no query, so `*IDN?`
             // proves nothing and costs a gateway the whole timeout. Its gateway

@@ -30,7 +30,7 @@
 
 use std::io::{self, Read, Write};
 use std::net::{SocketAddr, TcpStream, ToSocketAddrs, UdpSocket};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -148,40 +148,104 @@ impl Drop for InFlight {
 // with "+16" and was published as an unknown. Every VXI-11 exchange now takes
 // its HOST's turn here, whoever asks, for as long as its link is open.
 
-fn turns() -> &'static (Mutex<HashSet<String>>, Condvar) {
-    static TURNS: OnceLock<(Mutex<HashSet<String>>, Condvar)> = OnceLock::new();
-    TURNS.get_or_init(|| (Mutex::new(HashSet::new()), Condvar::new()))
+/// One host's pacing: held right now, not before `free_at`, failures in a row.
+#[derive(Default)]
+struct Pace {
+    held: bool,
+    free_at: Option<Instant>,
+    failures: u32,
 }
 
-/// This host's turn, held until dropped.
-pub struct HostTurn(String);
+fn turns() -> &'static (Mutex<HashMap<String, Pace>>, Condvar) {
+    static TURNS: OnceLock<(Mutex<HashMap<String, Pace>>, Condvar)> = OnceLock::new();
+    TURNS.get_or_init(|| (Mutex::new(HashMap::new()), Condvar::new()))
+}
+
+/// The strap (config.ini `host_min_gap_ms`, `host_backoff_ms`,
+/// `host_backoff_max_ms`): quiet time after each exchange, longer after a failure.
+#[derive(Clone, Copy, Debug)]
+pub struct Strap {
+    pub gap: Duration,
+    pub backoff: Duration,
+    pub backoff_max: Duration,
+}
+
+impl Strap {
+    pub fn of(s: &Settings) -> Strap {
+        Strap { gap: s.host_min_gap, backoff: s.host_backoff, backoff_max: s.host_backoff_max }
+    }
+
+    /// Quiet time owed after an exchange that ended this way.
+    fn quiet(&self, failures: u32) -> Duration {
+        if failures == 0 {
+            return self.gap;
+        }
+        let doubled = self.backoff.saturating_mul(1u32 << failures.saturating_sub(1).min(16));
+        doubled.min(self.backoff_max).max(self.gap)
+    }
+}
+
+/// This host's turn, held until dropped. Say how it went with [`HostTurn::failed`];
+/// a turn dropped without that counts as a success.
+pub struct HostTurn {
+    key: String,
+    strap: Strap,
+    failed: bool,
+}
 
 impl HostTurn {
-    /// Wait for `host` to be free — never past `deadline` (TimedOut), never once
-    /// the process is stopping (Stopped).
+    /// Wait for `host` to be free AND past its quiet time — never past
+    /// `deadline` (TimedOut), never once the process is stopping (Stopped).
     pub fn take(host: &str, deadline: Instant) -> Result<HostTurn, Vxi11Error> {
+        HostTurn::take_strapped(host, deadline, Strap::of(crate::settings::settings()))
+    }
+
+    pub fn take_strapped(host: &str, deadline: Instant, strap: Strap) -> Result<HostTurn, Vxi11Error> {
         let key = host.to_ascii_lowercase();
         let (lock, cvar) = turns();
-        let mut busy = lock.lock().unwrap();
-        while busy.contains(&key) {
+        let mut map = lock.lock().unwrap();
+        loop {
+            let now = Instant::now();
+            let pace = map.entry(key.clone()).or_default();
+            let quiet_until = pace.free_at.filter(|t| *t > now);
+            if !pace.held && quiet_until.is_none() {
+                pace.held = true;
+                return Ok(HostTurn { key, strap, failed: false });
+            }
             if stopping() {
                 return Err(Vxi11Error::Stopped);
+            }
+            // A host still quiet past the deadline is not worth waiting for.
+            if quiet_until.is_some_and(|t| t >= deadline) {
+                return Err(Vxi11Error::TimedOut);
             }
             let left = remaining(deadline);
             if left.is_zero() {
                 return Err(Vxi11Error::TimedOut);
             }
-            busy = cvar.wait_timeout(busy, left.min(Duration::from_millis(100))).unwrap().0;
+            let nap = quiet_until.map(|t| t - now).unwrap_or(left).min(left).min(Duration::from_millis(100));
+            map = cvar.wait_timeout(map, nap).unwrap().0;
         }
-        busy.insert(key.clone());
-        Ok(HostTurn(key))
+    }
+
+    /// The exchange on this turn failed: the host gets the backoff, not the gap.
+    pub fn failed(&mut self) {
+        self.failed = true;
     }
 }
 
 impl Drop for HostTurn {
     fn drop(&mut self) {
         let (lock, cvar) = turns();
-        lock.lock().unwrap().remove(&self.0);
+        let mut map = lock.lock().unwrap();
+        let pace = map.entry(self.key.clone()).or_default();
+        pace.held = false;
+        pace.failures = if self.failed { pace.failures.saturating_add(1) } else { 0 };
+        let quiet = self.strap.quiet(pace.failures);
+        if pace.failures > 0 && pace.failures <= 8 {
+            println!("      🪢 [VISA] {}: failed {} in a row — left alone {} ms", self.key, pace.failures, quiet.as_millis());
+        }
+        pace.free_at = Some(Instant::now() + quiet);
         cvar.notify_all();
     }
 }
@@ -695,7 +759,15 @@ pub fn exchange(x: &Exchange<'_>, s: &Settings) -> Result<String, Vxi11Error> {
 /// because [`decode_reply`] drops every byte that is not UTF-8.
 pub fn exchange_bytes(x: &Exchange<'_>, s: &Settings) -> Result<Vec<u8>, Vxi11Error> {
     let Some(_counted) = InFlight::enter() else { return Err(Vxi11Error::Stopped) };
-    let _turn = HostTurn::take(x.host, x.deadline)?;   // one exchange per gateway: see `HostTurn`
+    let mut turn = HostTurn::take_strapped(x.host, x.deadline, Strap::of(s))?;   // one exchange per gateway, strapped: see `HostTurn`
+    let result = exchange_on_turn(x, s);
+    if matches!(result, Err(ref e) if !matches!(e, Vxi11Error::Stopped | Vxi11Error::Device { .. })) {
+        turn.failed();
+    }
+    result
+}
+
+fn exchange_on_turn(x: &Exchange<'_>, s: &Settings) -> Result<Vec<u8>, Vxi11Error> {
     let mut channel = Channel::open(x.host, x.deadline, s)?;
     let wait = x.io_timeout + s.gateway_margin;
     let link = channel.create_link(x.device, x.io_timeout.min(s.link_lock_timeout_cap), wait)?;
