@@ -44,19 +44,35 @@ pub fn open_port(
     settings: LineSettings,
     timeout: Duration,
 ) -> Result<Box<dyn serialport::SerialPort>, String> {
-    let mut port = serialport::new(device_node(path), settings.baud)
-        .data_bits(settings.data_bits())
-        .parity(settings.parity_bits())
-        .stop_bits(settings.stop())
-        .flow_control(SerialportLine::flow_control(&settings))
-        .timeout(timeout)
-        .open()
-        .map_err(|e| format!("{path}: {e}"))?;
-    // Raised because an instrument in DTR/DSR flow control will not transmit
-    // until it sees this. Not raising it is indistinguishable from a dead meter.
-    let _ = port.write_data_terminal_ready(true);
-    let _ = port.write_request_to_send(true);
-    Ok(port)
+    let mut last_err = String::new();
+    for attempt in 0..5 {
+        match serialport::new(device_node(path), settings.baud)
+            .data_bits(settings.data_bits())
+            .parity(settings.parity_bits())
+            .stop_bits(settings.stop())
+            .flow_control(SerialportLine::flow_control(&settings))
+            .timeout(timeout)
+            .open()
+        {
+            Ok(mut port) => {
+                // Raised because an instrument in DTR/DSR flow control will not transmit
+                // until it sees this. Not raising it is indistinguishable from a dead meter.
+                let _ = port.write_data_terminal_ready(true);
+                let _ = port.write_request_to_send(true);
+                return Ok(port);
+            }
+            Err(e) => {
+                last_err = format!("{path}: {e}");
+                let msg = e.to_string().to_lowercase();
+                if attempt < 4 && (msg.contains("busy") || msg.contains("temporarily unavailable") || msg.contains("resource")) {
+                    std::thread::sleep(Duration::from_millis(30));
+                    continue;
+                }
+                return Err(last_err);
+            }
+        }
+    }
+    Err(last_err)
 }
 
 #[cfg(test)]
