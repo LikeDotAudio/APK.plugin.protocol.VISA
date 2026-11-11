@@ -32,7 +32,9 @@ pub(super) fn enqueue(
     payload: String,
 ) {
     let before = q.len();
-    let asks = |p: &str| apkaudio_visa::settings::settings().wants_reply(p);
+    // The SCPI decides query-or-set; the whole payload (with its asker's id,
+    // ROAD-3616) decides "identical", so only one asker's repeats fold.
+    let asks = |p: &str| apkaudio_visa::settings::settings().wants_reply(&super::envelope::command(p));
     if asks(&payload) {
         // An IDENTICAL query still pending would return an
         // identical answer to the same uncorrelated /Read
@@ -55,4 +57,27 @@ pub(super) fn enqueue(
         println!("   ⏭️  [VISA MQTT] superseded {dropped} pending on {topic_prefix}");
     }
     q.push_back((topic_prefix.to_string(), resource_name, payload));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn two_askers_identical_queries_are_two_jobs_one_askers_repeat_is_one() {
+        let mut q = std::collections::VecDeque::new();
+        let a = r#"{"command": "*IDN?", "correlation_id": "cert-1"}"#;
+        let b = r#"{"command": "*IDN?", "correlation_id": "page-1"}"#;
+        enqueue(&mut q, "t", "R".into(), a.into());
+        enqueue(&mut q, "t", "R".into(), b.into());
+        enqueue(&mut q, "t", "R".into(), "*IDN?".into());
+        enqueue(&mut q, "t", "R".into(), "*IDN?".into());
+        let left: Vec<_> = q.iter().map(|j| j.2.clone()).collect();
+        assert_eq!(left, vec![a.to_string(), b.to_string(), "*IDN?".to_string()]);
+        // an enveloped set is still a set: a newer one supersedes it
+        enqueue(&mut q, "t", "R".into(), r#"{"command": "VOLT 1", "correlation_id": "x"}"#.into());
+        enqueue(&mut q, "t", "R".into(), "VOLT 2".into());
+        assert_eq!(q.back().unwrap().2, "VOLT 2");
+        assert_eq!(q.len(), 4, "the queries stay, the superseded set went");
+    }
 }

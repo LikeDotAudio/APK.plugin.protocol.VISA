@@ -5,6 +5,7 @@
 //! reads it and a worker thread talks to the instruments.
 
 mod diagnose;
+mod envelope;
 mod queue;
 mod red_flag;
 mod refresh;
@@ -61,13 +62,13 @@ pub(crate) fn spawn_visa_write_daemon(
     // wire today and two written down, and WHICH ONE IS THE CONTRACT IS AN OPEN
     // DECISION, not an oversight.
     //
-    // If the id is brought here: `/Reply` (`reply::publish_reply`) is the
-    // surface for it — it is unretained and already carries `command`, `raw`
-    // and `resource` — and the write queue must be read first.
-    // `queue::enqueue` drops a pending query whose payload is byte-identical
-    // and drops superseded non-query writes, so a timeout cannot tell "no
-    // answer" from "never asked", and an id in the payload changes what those
-    // two rules collapse.
+    // THE ID IS BROUGHT HERE (ROAD-3616, `envelope`): this consumer now also
+    // takes `{command, correlation_id}` on `/Write`, sends only the command,
+    // and echoes `correlation_id` on `/Reply` beside `command` — so an asker
+    // matches its own answer, not the first one with the same command text.
+    // A bare SCPI payload is unchanged. `queue::enqueue` keeps the envelope
+    // whole, so its "byte-identical pending query" rule folds only one
+    // asker's repeats, never two askers' questions into one answer.
     //
     // The four subscriptions (`topics::subscriptions`) are made by the router on
     // every ConnAck, so a reconnect — paced by `broker_backoff` there — comes

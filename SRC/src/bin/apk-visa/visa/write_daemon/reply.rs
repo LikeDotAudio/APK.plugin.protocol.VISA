@@ -54,7 +54,12 @@ pub(super) fn publish_reply_from_reader(client: &rumqttc::Client, topic_prefix: 
 /// The `/Reply` topic and envelope for one exchange's outcome.
 fn reply_message(topic_prefix: &str, resource: &str, command: &str,
                  outcome: Result<Answer<'_>, &str>, extra: &[(&str, serde_json::Value)]) -> (String, Vec<u8>) {
+    // WHO ASKED (ROAD-3616): an enveloped write's id comes back beside its command.
+    let (command, asker) = super::envelope::split(command);
     let mut envelope = serde_json::json!({ "command": command, "resource": resource });
+    if let Some(id) = asker {
+        envelope["correlation_id"] = id.into();
+    }
     for (k, v) in extra {
         envelope[*k] = v.clone();
     }
@@ -120,6 +125,18 @@ fn base64(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_reply_names_its_asker_when_the_write_did() {
+        let (_t, bytes) = reply_message("p", "R", r#"{"command": "*IDN?", "correlation_id": "cert-9"}"#,
+                                        Ok(Answer::Text("ACME,M1,0,1")), &[]);
+        let env: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!((env["command"].as_str(), env["correlation_id"].as_str()), (Some("*IDN?"), Some("cert-9")));
+        let (_t, bytes) = reply_message("p", "R", "*IDN?", Err("timed out"), &[]);
+        let env: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(env["command"].as_str(), Some("*IDN?"));
+        assert!(env.get("correlation_id").is_none());
+    }
 
     #[test]
     fn base64_matches_the_standard_vectors() {

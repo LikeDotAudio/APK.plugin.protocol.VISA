@@ -178,11 +178,14 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
     {
         {
             let (topic_prefix, resource_name, payload) = job;
+            // Only the SCPI goes to the unit; `payload` (with its asker's id,
+            // ROAD-3616) is what each `/Reply` below is said under.
+            let command = super::envelope::command(&payload);
 
-            println!("   📡 [VISA MQTT] Executing on {} -> {}", resource_name, payload);
+            println!("   📡 [VISA MQTT] Executing on {} -> {}", resource_name, command);
 
             // Hard Reset trigger: executing *RST / RESET explicitly requests an immediate re-discovery pass
-            if is_hard_reset(&payload) {
+            if is_hard_reset(&command) {
                 println!("   🔥 [VISA MQTT] Hard Reset requested on {}. Triggering immediate re-discovery...", resource_name);
                 let _ = rescan_tx_worker.try_send(());
             }
@@ -203,7 +206,7 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
             let mut on = apkaudio_visa::activity::busy(&resource_name);
             say_activity(mqtt_client_worker, &topic_prefix, &resource_name);
             let started = std::time::Instant::now();
-            let result = apkaudio_visa::instrument::write_bytes(&resource_name, &payload, settings());
+            let result = apkaudio_visa::instrument::write_bytes(&resource_name, &command, settings());
             let elapsed = started.elapsed();
             if result.is_ok() {
                 on.answered();
@@ -233,7 +236,7 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
                         *n
                     };
                     // CHECKED: the instrument is asked why (its error queue).
-                    let d = diagnose_failure(&resource_name, &payload, in_row, settings());
+                    let d = diagnose_failure(&resource_name, &command, in_row, settings());
                     if d.cleared {
                         // A clean slate: the next failure counts from one,
                         // and clears again only after as many more.
@@ -244,8 +247,8 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
                     // LOGGED and FLAGGED: 🚩 here, red_flag on /Reply (the ticket).
                     let mut fields = d.fields();
                     fields.push(elapsed_ms.clone());
-                    if let Some(flag) = red_flag::assess(&payload, elapsed, Some(&said), settings()) {
-                        say_flag(&resource_name, &payload, &flag);
+                    if let Some(flag) = red_flag::assess(&command, elapsed, Some(&said), settings()) {
+                        say_flag(&resource_name, &command, &flag);
                         fields.push(("red_flag", flag));
                     }
                     publish_reply_with(mqtt_client_worker, &topic_prefix, &resource_name, &payload,
@@ -277,11 +280,11 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
             failures.lock().unwrap().remove(&resource_name);
             held.lock().unwrap().remove(&resource_name);
             let mut fields = vec![elapsed_ms];
-            if let Some(flag) = red_flag::assess(&payload, elapsed, None, settings()) {
-                say_flag(&resource_name, &payload, &flag);
+            if let Some(flag) = red_flag::assess(&command, elapsed, None, settings()) {
+                say_flag(&resource_name, &command, &flag);
                 fields.push(("red_flag", flag));
             }
-            if settings().wants_reply(&payload) {
+            if settings().wants_reply(&command) {
                 // A definite-length block or a HOYI frame (trailing terminator
                 // allowed) whose payload is NOT text: a picture, BYTE/WORD
                 // waveform data, an N9340B debug trace. A block of ASCII
