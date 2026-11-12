@@ -61,6 +61,9 @@ From this repository's own commits (the commit message is the record):
 - fix(visa): a restart is not the instrument, a dead gateway is one gateway ticket (ROAD-3732) (`7f47983`)
 - pin sdk-v2.4 (ROAD-3731: contracts 2.4.0 published) (`f8f39c7`)
 - ROAD-3731: error/warn prints go through apk_plugin_runner::elog! (31 lines) so they reach System/Log/<token>/<level> (`bd05438`)
+- instrument.rs: inline tests moved to instrument/tests.rs (ROAD-3758) (`b6000fc`)
+- vxi11.rs: framing and turn-taking split into vxi11/xdr.rs and vxi11/link.rs (ROAD-3758) (`da8b1d6`)
+- ROAD-3779: every loopback test gets its own host, so the turn table never couples them (`eda2ef5`)
 
 ## Releases
 - **Released `2.0.0`, tag `v2.0.0`** (2026-11-01, ROAD-3452, the owner's V2) — on `sdk-v2.0` (contracts 2.0.0); every manifest says 2.0.0; GitHub release `v2.0.0`.
