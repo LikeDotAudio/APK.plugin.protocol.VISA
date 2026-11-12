@@ -524,3 +524,145 @@ fn a_traced_exchange_says_each_wire_step_in_order() {
     let _ = exchange_to(&s, false, true);
     assert!(!crate::trace::on());
 }
+
+// ── ROAD-3723: one hung address on a shared gateway ───────────────────────
+
+#[test]
+fn one_failing_address_backs_off_alone_and_the_gateways_other_addresses_go_on() {
+    let strap = Strap { gap: Duration::from_millis(20), backoff: Duration::from_millis(400), backoff_max: Duration::from_millis(800) };
+    let host = "isolate-test.gateway";
+    let soon = || Instant::now() + Duration::from_millis(150);
+    let mut hung = HostTurn::take_for(host, Some("gpib7,30"), soon(), strap).expect("free");
+    hung.address_failed();
+    drop(hung);
+    // the scope on the same gateway goes after the gap, not the backoff
+    let t0 = Instant::now();
+    drop(HostTurn::take_for(host, Some("gpib7,6"), soon(), strap).expect("another address is not held up"));
+    assert!(t0.elapsed() < Duration::from_millis(120), "waited {:?}", t0.elapsed());
+    // the hung address itself gives up at once inside its backoff
+    let t1 = Instant::now();
+    assert!(matches!(HostTurn::take_for(host, Some("GPIB7,30"), soon(), strap), Err(Vxi11Error::TimedOut)));
+    assert!(t1.elapsed() < Duration::from_millis(50), "no point waiting: {:?}", t1.elapsed());
+    // and once its backoff is over it is asked again; a success forgives it
+    drop(HostTurn::take_for(host, Some("gpib7,30"), Instant::now() + Duration::from_secs(2), strap).expect("after its backoff"));
+    drop(HostTurn::take_for(host, Some("gpib7,30"), soon(), strap).expect("forgiven"));
+    // a GATEWAY failure still quiets every address on it
+    let mut gw = HostTurn::take_for(host, Some("gpib7,16"), soon(), strap).expect("free");
+    gw.failed();
+    drop(gw);
+    assert!(matches!(HostTurn::take_for(host, Some("gpib7,23"), soon(), strap), Err(Vxi11Error::TimedOut)));
+}
+
+/// A gateway with many connections and an ABORT CHANNEL, on 127.0.0.2: a link
+/// to `gpib7,30` writes, then its read never comes back until a device_abort
+/// arrives on the abort port (then it answers error 23, as an E5810 does);
+/// every other address answers `*IDN?` at once. Logs (connection, procedure).
+fn fake_shared_gateway() -> (u16, Arc<Mutex<Vec<(usize, u32)>>>) {
+    use std::sync::Condvar;
+    let core = TcpListener::bind("127.0.0.2:0").unwrap();
+    let abort = TcpListener::bind("127.0.0.2:0").unwrap();
+    let (port, abort_port) = (core.local_addr().unwrap().port(), abort.local_addr().unwrap().port());
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let aborted = Arc::new((Mutex::new(false), Condvar::new()));
+    fn read_call(conn: &mut TcpStream) -> Option<Vec<u8>> {
+        let mut mark = [0u8; 4];
+        conn.read_exact(&mut mark).ok()?;
+        let mut body = vec![0u8; (u32::from_be_bytes(mark) & FRAGMENT_LENGTH) as usize];
+        conn.read_exact(&mut body).ok()?;
+        Some(body)
+    }
+    let word = |b: &[u8], i: usize| u32::from_be_bytes(b[i * 4..i * 4 + 4].try_into().unwrap());
+    {
+        let (log, aborted) = (log.clone(), aborted.clone());
+        std::thread::spawn(move || {
+            for mut conn in abort.incoming().flatten() {
+                while let Some(body) = read_call(&mut conn) {
+                    log.lock().unwrap().push((usize::MAX, word(&body, 5)));
+                    assert_eq!((word(&body, 3), word(&body, 5)), (DEVICE_ASYNC, DEVICE_ABORT));
+                    *aborted.0.lock().unwrap() = true;
+                    aborted.1.notify_all();
+                    let _ = conn.write_all(&record(&reply(word(&body, 0), &ok_error())));
+                }
+            }
+        });
+    }
+    {
+        let log = log.clone();
+        std::thread::spawn(move || {
+            for (n, conn) in core.incoming().flatten().enumerate() {
+                let (log, aborted) = (log.clone(), aborted.clone());
+                std::thread::spawn(move || {
+                    let mut conn = conn;
+                    let mut device = String::new();
+                    while let Some(body) = read_call(&mut conn) {
+                        let (xid, proc_) = (word(&body, 0), word(&body, 5));
+                        log.lock().unwrap().push((n, proc_));
+                        let args = &body[40..];
+                        let r = match proc_ {
+                            CREATE_LINK => {
+                                let len = word(args, 3) as usize;
+                                device = String::from_utf8_lossy(&args[16..16 + len]).into_owned();
+                                XdrWriter::new().i32(0).i32(n as i32).u32(abort_port as u32).u32(1024).bytes()
+                            }
+                            DEVICE_WRITE => ok_write(6),
+                            DEVICE_READ if device == "gpib7,30" => {
+                                let (lock, cvar) = &*aborted;
+                                let mut done = lock.lock().unwrap();
+                                while !*done {
+                                    let (g, t) = cvar.wait_timeout(done, Duration::from_secs(5)).unwrap();
+                                    done = g;
+                                    if t.timed_out() {
+                                        break;
+                                    }
+                                }
+                                *done = false;
+                                XdrWriter::new().i32(23).u32(0).opaque(b"").bytes()
+                            }
+                            DEVICE_READ => read_reply(REASON_END, b"HEWLETT-PACKARD,54642D,0,1\n"),
+                            _ => ok_error(),
+                        };
+                        if conn.write_all(&record(&reply(xid, &r))).is_err() {
+                            return;
+                        }
+                    }
+                });
+            }
+        });
+    }
+    (port, log)
+}
+
+/// THE 66000A AT GPIB 30, STAGED (ROAD-3723). Its read hangs past our socket's
+/// wait; the client aborts it on the abort channel (so the clear and the
+/// teardown are answered at once), only gpib7,30 backs off, and the scope at
+/// gpib7,6 on the same gateway is asked — and answers — inside that backoff.
+#[test]
+fn a_hung_address_is_aborted_and_isolated_the_scope_beside_it_still_answers() {
+    let (port, log) = fake_shared_gateway();
+    let s = Settings::from_layers(crate::settings::CONFIG_INI, &format!(
+        "[visa]\nhost_min_gap_ms = 0\nhost_backoff_ms = 3000\nhost_backoff_max_ms = 3000\n\
+         vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\ngateway_margin_ms = 100\ndestroy_timeout_ms = 1500\n"
+    )).unwrap();
+    let ask = |device: &str, budget_ms: u64| {
+        exchange(&Exchange {
+            host: "127.0.0.2", device, command: "*IDN?", want_reply: true,
+            io_timeout: Duration::from_millis(100), deadline: Instant::now() + Duration::from_millis(budget_ms),
+            clear_on_failure: true,
+        }, &s)
+    };
+    let t0 = Instant::now();
+    let err = ask("gpib7,30", 400).unwrap_err();
+    assert!(matches!(err, Vxi11Error::TimedOut), "{err}");
+    // aborted, so the clear and destroy did not each wait out destroy_timeout
+    assert!(t0.elapsed() < Duration::from_millis(1200), "teardown queued behind the hang: {:?}", t0.elapsed());
+    let hung: Vec<u32> = log.lock().unwrap().iter().map(|(_, p)| *p).collect();
+    assert_eq!(hung, vec![CREATE_LINK, DEVICE_WRITE, DEVICE_READ, DEVICE_ABORT, DEVICE_CLEAR, DESTROY_LINK]);
+    // the scope beside it, inside the 3 s backoff the old host-wide strap imposed
+    let t1 = Instant::now();
+    assert_eq!(ask("gpib7,6", 600).expect("the scope answers"), "HEWLETT-PACKARD,54642D,0,1");
+    assert!(t1.elapsed() < Duration::from_millis(300), "{:?}", t1.elapsed());
+    // the hung address is left alone: refused at once, nothing sent
+    let before = log.lock().unwrap().len();
+    assert!(matches!(ask("gpib7,30", 600), Err(Vxi11Error::TimedOut)));
+    assert_eq!(log.lock().unwrap().len(), before, "nothing was sent to the address in its backoff");
+}

@@ -70,6 +70,11 @@ const DEVICE_WRITE: u32 = 11;
 const DEVICE_READ: u32 = 12;
 const DEVICE_CLEAR: u32 = 15;
 const DESTROY_LINK: u32 = 23;
+// DEVICE_ASYNC, the abort channel (VXI-11 B.5): its own TCP port, named by
+// create_link, so an abort is heard while the core channel is busy.
+const DEVICE_ASYNC: u32 = 395_184;
+const DEVICE_ASYNC_VERSION: u32 = 1;
+const DEVICE_ABORT: u32 = 1;
 /// device_write flag: this chunk ends the message (assert EOI).
 const FLAG_END: u32 = 0x08;
 /// device_read reason bits: the termination character, and END (EOI).
@@ -188,12 +193,33 @@ impl Strap {
     }
 }
 
-/// This host's turn, held until dropped. Say how it went with [`HostTurn::failed`];
-/// a turn dropped without that counts as a success.
+/// This host's turn, held until dropped. Say how it went with [`HostTurn::failed`]
+/// (the GATEWAY failed: every address on it waits the backoff) or
+/// [`HostTurn::address_failed`] (ONE ADDRESS failed: only it waits the
+/// backoff, the gateway's other addresses keep the gap); a turn dropped
+/// without either counts as a success.
+///
+/// ONE HUNG ADDRESS NEVER DARKENS ITS GATEWAY (ROAD-3723). The backoff used to
+/// be the host's alone, so the 66000A at gpib7,30 timing out again and again
+/// pushed the whole E5810 into a quiet time doubling to 60 s — and the scopes
+/// at gpib7,6 and gpib7,16, asked meanwhile with ordinary deadlines, gave up
+/// in the queue without ever being sent. The turn is still ONE PER GATEWAY
+/// (the GPIB bus behind it is one bus); the backoff is per address.
 pub struct HostTurn {
     key: String,
+    address: Option<String>,
     strap: Strap,
-    failed: bool,
+    failed: Option<Blame>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Blame {
+    Gateway,
+    Address,
+}
+
+fn address_key(host: &str, device: &str) -> String {
+    format!("{}/{}", host.to_ascii_lowercase(), device.to_ascii_lowercase())
 }
 
 impl HostTurn {
@@ -204,21 +230,35 @@ impl HostTurn {
     }
 
     pub fn take_strapped(host: &str, deadline: Instant, strap: Strap) -> Result<HostTurn, Vxi11Error> {
+        HostTurn::take_for(host, None, deadline, strap)
+    }
+
+    /// [`HostTurn::take_strapped`] for one `device` on `host`: it waits for the
+    /// gateway AND for that address's own quiet time (its backoff after its
+    /// own failures). An address still quiet past the deadline gives up at
+    /// once, without holding anyone else up.
+    pub fn take_for(host: &str, device: Option<&str>, deadline: Instant, strap: Strap) -> Result<HostTurn, Vxi11Error> {
         let key = host.to_ascii_lowercase();
+        let address = device.map(|d| address_key(host, d));
         let (lock, cvar) = turns();
         let mut map = lock.lock().unwrap();
         loop {
             let now = Instant::now();
+            let own_quiet = address
+                .as_ref()
+                .and_then(|a| map.get(a))
+                .and_then(|p| p.free_at)
+                .filter(|t| *t > now);
             let pace = map.entry(key.clone()).or_default();
-            let quiet_until = pace.free_at.filter(|t| *t > now);
+            let quiet_until = pace.free_at.filter(|t| *t > now).max(own_quiet);
             if !pace.held && quiet_until.is_none() {
                 pace.held = true;
-                return Ok(HostTurn { key, strap, failed: false });
+                return Ok(HostTurn { key, address, strap, failed: None });
             }
             if stopping() {
                 return Err(Vxi11Error::Stopped);
             }
-            // A host still quiet past the deadline is not worth waiting for.
+            // A host (or address) still quiet past the deadline is not worth waiting for.
             if quiet_until.is_some_and(|t| t >= deadline) {
                 return Err(Vxi11Error::TimedOut);
             }
@@ -231,9 +271,17 @@ impl HostTurn {
         }
     }
 
-    /// The exchange on this turn failed: the host gets the backoff, not the gap.
+    /// The GATEWAY failed on this turn (no connection, no link, links closed):
+    /// the host gets the backoff, not the gap.
     pub fn failed(&mut self) {
-        self.failed = true;
+        self.failed = Some(Blame::Gateway);
+    }
+
+    /// This turn's ADDRESS failed (its link was made, then it went quiet):
+    /// that address gets the backoff; the gateway only the gap. A turn taken
+    /// without a device blames the gateway.
+    pub fn address_failed(&mut self) {
+        self.failed = Some(if self.address.is_some() { Blame::Address } else { Blame::Gateway });
     }
 }
 
@@ -241,14 +289,31 @@ impl Drop for HostTurn {
     fn drop(&mut self) {
         let (lock, cvar) = turns();
         let mut map = lock.lock().unwrap();
+        let now = Instant::now();
+        let host_failed = self.failed == Some(Blame::Gateway);
         let pace = map.entry(self.key.clone()).or_default();
         pace.held = false;
-        pace.failures = if self.failed { pace.failures.saturating_add(1) } else { 0 };
+        pace.failures = if host_failed { pace.failures.saturating_add(1) } else { 0 };
         let quiet = self.strap.quiet(pace.failures);
         if pace.failures > 0 && pace.failures <= 8 {
             println!("      🪢 [VISA] {}: failed {} in a row — left alone {} ms", self.key, pace.failures, quiet.as_millis());
         }
-        pace.free_at = Some(Instant::now() + quiet);
+        pace.free_at = Some(now + quiet);
+        if let Some(address) = &self.address {
+            let own = map.entry(address.clone()).or_default();
+            if self.failed == Some(Blame::Address) {
+                own.failures = own.failures.saturating_add(1);
+                let quiet = self.strap.quiet(own.failures);
+                own.free_at = Some(now + quiet);
+                if own.failures <= 8 {
+                    println!("      🪢 [VISA] {address}: failed {} in a row — this address left alone {} ms; the gateway's other addresses go on",
+                             own.failures, quiet.as_millis());
+                }
+            } else if self.failed.is_none() {
+                own.failures = 0;
+                own.free_at = None;
+            }
+        }
         cvar.notify_all();
     }
 }
@@ -503,6 +568,8 @@ pub struct Channel {
     deadline: Instant,
     stop_poll: Duration,
     max_record: usize,
+    /// DEVICE_CORE, or DEVICE_ASYNC on an abort channel.
+    prog: u32,
 }
 
 /// What `create_link` gave back.
@@ -511,6 +578,8 @@ pub struct Link {
     pub id: i32,
     /// The largest `device_write` payload the device accepts in one call.
     pub max_recv_size: u32,
+    /// The gateway's DEVICE_ASYNC (abort) port for this link; 0 when it named none.
+    pub abort_port: u16,
 }
 
 impl Channel {
@@ -547,6 +616,7 @@ impl Channel {
             deadline,
             stop_poll: s.stop_poll,
             max_record: s.read_request_bytes as usize + REPLY_OVERHEAD,
+            prog: DEVICE_CORE,
         })
     }
 
@@ -574,7 +644,7 @@ impl Channel {
         }
         self.stream.set_write_timeout(Some(left)).map_err(from_io)?;
         self.stream
-            .write_all(&record(&call_message(want, DEVICE_CORE, DEVICE_CORE_VERSION, proc_, args)))
+            .write_all(&record(&call_message(want, self.prog, if self.prog == DEVICE_ASYNC { DEVICE_ASYNC_VERSION } else { DEVICE_CORE_VERSION }, proc_, args)))
             .map_err(from_io)?;
         loop {
             let reply = self.read_record(until, honour_stop)?;
@@ -643,12 +713,12 @@ impl Channel {
             let mut r = XdrReader::new(&reply);
             let code = r.i32()?;
             let id = r.i32()?;
-            let _abort_port = r.u32()?;
+            let abort_port = r.u32()?;
             let max_recv_size = r.u32()?;
             if code != 0 {
                 return Err(Vxi11Error::Device { op: "create_link", code });
             }
-            Ok(Link { id, max_recv_size })
+            Ok(Link { id, max_recv_size, abort_port: u16::try_from(abort_port).unwrap_or(0) })
         })();
         trace::step("create_link", || json!({"device": device, "lock_timeout_ms": millis(lock_timeout),
             "ms": trace::ms_since(asked), "ok": outcome.is_ok(),
@@ -763,6 +833,33 @@ impl Channel {
         outcome
     }
 
+    /// device_abort on the link's ABORT CHANNEL — a second connection to the
+    /// port create_link named — for the call this channel is still waiting on
+    /// (VXI-11 B.5.1). The gateway ends that call with error 23 (abort), so
+    /// the clear and destroy_link behind it are answered at once instead of
+    /// queueing behind an exchange the gateway is still stuck in. Attempted
+    /// past the deadline and past a stop, like the teardown it precedes.
+    pub fn device_abort(&mut self, link: Link, wait: Duration, s: &Settings) -> Result<(), Vxi11Error> {
+        let asked = Instant::now();
+        let outcome = (|| {
+            if link.abort_port == 0 {
+                return Err(Vxi11Error::Rpc("the gateway named no abort port".into()));
+            }
+            let host = self.stream.peer_addr().map_err(from_io)?.ip().to_string();
+            let mut abort = Channel::connect(&host, link.abort_port, Instant::now() + wait, s)?;
+            abort.prog = DEVICE_ASYNC;
+            let reply = abort.call(DEVICE_ABORT, &XdrWriter::new().i32(link.id).bytes(), wait, true, false)?;
+            match XdrReader::new(&reply).i32()? {
+                0 => Ok(()),
+                code => Err(Vxi11Error::Device { op: "abort", code }),
+            }
+        })();
+        trace::step("device_abort", || json!({"link_id": link.id, "abort_port": link.abort_port, "ms": trace::ms_since(asked),
+            "ok": outcome.is_ok(), "error": outcome.as_ref().err().map(|e| e.to_string()),
+            "meaning": "our socket gave up while the gateway was still on this call: it is told to abandon it, so this address's hang ends here"}));
+        outcome
+    }
+
     /// destroy_link. Always attempted — past the deadline and past a stop —
     /// with its own `wait`: this is the call that keeps a link from being
     /// held open on the gateway for its whole keepalive.
@@ -810,22 +907,28 @@ pub fn exchange(x: &Exchange<'_>, s: &Settings) -> Result<String, Vxi11Error> {
 pub fn exchange_bytes(x: &Exchange<'_>, s: &Settings) -> Result<Vec<u8>, Vxi11Error> {
     let Some(_counted) = InFlight::enter() else { return Err(Vxi11Error::Stopped) };
     let asked = Instant::now();
-    let turn = HostTurn::take_strapped(x.host, x.deadline, Strap::of(s));   // one exchange per gateway, strapped: see `HostTurn`
+    let turn = HostTurn::take_for(x.host, Some(x.device), x.deadline, Strap::of(s));   // one exchange per gateway, strapped; backoff per address: see `HostTurn`
     trace::step("host_turn", || json!({"host": x.host, "waited_ms": trace::ms_since(asked), "ok": turn.is_ok(),
         "gap_ms": s.host_min_gap.as_millis() as u64, "error": turn.as_ref().err().map(|e| e.to_string()),
         "meaning": turn.as_ref().err().map(|_| "another exchange held this gateway (or its quiet time after a failure) past the deadline")}));
     let mut turn = turn?;
-    let result = exchange_on_turn(x, s);
-    if matches!(result, Err(ref e) if !matches!(e, Vxi11Error::Stopped | Vxi11Error::Device { .. })) {
-        turn.failed();
+    let mut linked = false;
+    let result = exchange_on_turn(x, s, &mut linked);
+    match &result {
+        Err(Vxi11Error::Stopped | Vxi11Error::Device { .. }) | Ok(_) => {}
+        // The link was made, then THIS ADDRESS went quiet: only it backs off.
+        Err(Vxi11Error::TimedOut | Vxi11Error::Io(_)) if linked => turn.address_failed(),
+        // No connection, no link, or the gateway closed us: the gateway backs off.
+        Err(_) => turn.failed(),
     }
     result
 }
 
-fn exchange_on_turn(x: &Exchange<'_>, s: &Settings) -> Result<Vec<u8>, Vxi11Error> {
+fn exchange_on_turn(x: &Exchange<'_>, s: &Settings, linked: &mut bool) -> Result<Vec<u8>, Vxi11Error> {
     let mut channel = Channel::open(x.host, x.deadline, s)?;
     let wait = x.io_timeout + s.gateway_margin;
     let link = channel.create_link(x.device, x.io_timeout.min(s.link_lock_timeout_cap), wait)?;
+    *linked = true;
     let owing = owed_key(&channel, x.device);
 
     // AN ANSWER OWED FROM BEFORE is cleared before this question is written:
@@ -850,11 +953,24 @@ fn exchange_on_turn(x: &Exchange<'_>, s: &Settings) -> Result<Vec<u8>, Vxi11Erro
         channel.device_read(link, s.read_request_bytes, x.io_timeout, wait)
     })();
 
+    // OUR SOCKET GAVE UP, THE GATEWAY HAS NOT: it is still inside that write
+    // or read (a device holding the handshake), and everything sent on this
+    // channel would queue behind it. Abort it on the abort channel first.
+    let aborted = matches!(outcome, Err(Vxi11Error::TimedOut)) && channel.device_abort(link, s.destroy_timeout, s).is_ok();
+    if matches!(outcome, Err(Vxi11Error::TimedOut)) && !aborted {
+        eprintln!("      ⚠️ [VISA] {}/{}: abort not heard — the link is dropped with its connection", x.host, x.device);
+    }
     if outcome.is_err() && x.clear_on_failure {
         // A failed exchange leaves the instrument mid-sentence. Device clear
         // is how GPIB says "forget what you were saying", and it is what keeps
         // ONE bad query from taking the next several down with it.
-        let _ = channel.device_clear(link, x.io_timeout.min(s.destroy_timeout), s.destroy_timeout);
+        // (Not when the socket gave up and the abort was not heard: the clear
+        // would only queue behind the stuck call for its whole wait — the
+        // destroy_link below goes, and the dropped connection ends the link.)
+        let stuck = matches!(outcome, Err(Vxi11Error::TimedOut)) && !aborted;
+        if !stuck {
+            let _ = channel.device_clear(link, x.io_timeout.min(s.destroy_timeout), s.destroy_timeout);
+        }
         // The clear forgets what was queued NOW. A query still being worked on
         // (a self-test, a slow measurement) answers after it, so a failed
         // query leaves the instrument owing an answer until the next exchange
