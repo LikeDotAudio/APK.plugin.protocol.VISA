@@ -173,7 +173,13 @@ pub(crate) fn spawn_visa_heartbeat(
                         && now.saturating_sub(last) >= device_doc::VERIFIED_TTL_SECS / 2
                         && device_doc::text(&doc, "connected") == "1"
                     {
-                        publish_patch(&client, prefix, &[(VERIFIED_AT, json!(at))]);
+                        // …and its presence, as a heartbeat's Verified does: a
+                        // claim not renewed decays to "offline (not seen)".
+                        let mut fields = vec![(VERIFIED_AT, json!(at))];
+                        if let Some(link) = claim_presence(resource, &doc) {
+                            fields.push(("presence_topic", json!(link)));
+                        }
+                        publish_patch(&client, prefix, &fields);
                         continue;
                     }
                 }
