@@ -10,6 +10,8 @@ use super::*;
 use std::net::{TcpListener, UdpSocket};
 use std::sync::{Arc, Mutex};
 
+use crate::test_hosts::own_loopback;
+
 fn settings(extra: &str) -> Settings {
     Settings::from_layers(crate::settings::CONFIG_INI, &format!("[visa]\nhost_min_gap_ms = 0\nhost_backoff_ms = 0\nhost_backoff_max_ms = 0\n{extra}")).unwrap()
 }
@@ -94,10 +96,10 @@ fn a_device_error_says_what_it_means() {
 /// What the fake does with one call: the frames to send back, in order.
 type Script = dyn Fn(u32, u32, &[u8]) -> Vec<Vec<u8>> + Send + Sync;
 
-/// One connection's worth of VXI-11 on loopback. Every procedure called is
+/// One connection's worth of VXI-11 on `host` (a loopback address). Every procedure called is
 /// logged, in order, so a test can see the teardown happened.
-fn fake_gateway(script: Box<Script>) -> (u16, Arc<Mutex<Vec<u32>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+fn fake_gateway(host: &str, script: Box<Script>) -> (u16, Arc<Mutex<Vec<u32>>>) {
+    let listener = TcpListener::bind((host, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let log = Arc::new(Mutex::new(Vec::new()));
     let seen = log.clone();
@@ -142,9 +144,9 @@ fn read_reply(reason: u32, data: &[u8]) -> Vec<u8> {
     XdrWriter::new().i32(0).u32(reason).opaque(data).bytes()
 }
 
-/// A portmapper on loopback UDP that says DEVICE_CORE is on `tcp_port`.
-fn fake_portmapper(tcp_port: u16) -> u16 {
-    let socket = UdpSocket::bind("127.0.0.1:0").unwrap();
+/// A portmapper on `host` (loopback UDP) that says DEVICE_CORE is on `tcp_port`.
+fn fake_portmapper(host: &str, tcp_port: u16) -> u16 {
+    let socket = UdpSocket::bind((host, 0)).unwrap();
     let port = socket.local_addr().unwrap().port();
     std::thread::spawn(move || {
         let mut buf = [0u8; 512];
@@ -159,13 +161,13 @@ fn fake_portmapper(tcp_port: u16) -> u16 {
     port
 }
 
-/// One `*IDN?` to `gpib7,5` on loopback; `s` says which port (portmapper or
+/// One `*IDN?` to `gpib7,5` on `host`; `s` says which port (portmapper or
 /// fallback) the fake gateway is on.
-fn exchange_to(s: &Settings, want_reply: bool, clear: bool) -> Result<String, Vxi11Error> {
+fn exchange_to(host: &str, s: &Settings, want_reply: bool, clear: bool) -> Result<String, Vxi11Error> {
     let deadline = Instant::now() + s.probe_deadline;
     exchange(
         &Exchange {
-            host: "127.0.0.1",
+            host,
             device: "gpib7,5",
             command: "*IDN?",
             want_reply,
@@ -179,17 +181,19 @@ fn exchange_to(s: &Settings, want_reply: bool, clear: bool) -> Result<String, Vx
 
 #[test]
 fn the_portmapper_names_the_core_port() {
-    let pm = fake_portmapper(4321);
-    assert_eq!(portmapper_getport("127.0.0.1", pm, Duration::from_millis(500)), Some(4321));
+    let host = own_loopback();
+    let pm = fake_portmapper(&host, 4321);
+    assert_eq!(portmapper_getport(&host, pm, Duration::from_millis(500)), Some(4321));
     // Nobody home: no answer, and the caller falls back.
-    let silent = UdpSocket::bind("127.0.0.1:0").unwrap();
+    let silent = UdpSocket::bind((host.as_str(), 0)).unwrap();
     let silent_port = silent.local_addr().unwrap().port();
-    assert_eq!(portmapper_getport("127.0.0.1", silent_port, Duration::from_millis(100)), None);
+    assert_eq!(portmapper_getport(&host, silent_port, Duration::from_millis(100)), None);
 }
 
 #[test]
 fn a_query_creates_writes_reads_and_destroys_the_link() {
-    let (port, log) = fake_gateway(Box::new(|xid, proc_, args| {
+    let host = own_loopback();
+    let (port, log) = fake_gateway(&host, Box::new(|xid, proc_, args| {
         let r = match proc_ {
             CREATE_LINK => {
                 // The device named by the resource, not a blanket inst0.
@@ -212,9 +216,9 @@ fn a_query_creates_writes_reads_and_destroys_the_link() {
         };
         vec![record(&reply(xid, &r))]
     }));
-    let pm = fake_portmapper(port);
+    let pm = fake_portmapper(&host, port);
     let s = settings(&format!("portmapper_port = {pm}\n"));
-    assert_eq!(exchange_to(&s, true, false).unwrap(), "HEWLETT-PACKARD,34401A,0,11-5-2");
+    assert_eq!(exchange_to(&host, &s, true, false).unwrap(), "HEWLETT-PACKARD,34401A,0,11-5-2");
     assert_eq!(*log.lock().unwrap(), vec![CREATE_LINK, DEVICE_WRITE, DEVICE_READ, DEVICE_READ, DESTROY_LINK]);
 }
 
@@ -222,7 +226,8 @@ fn a_query_creates_writes_reads_and_destroys_the_link() {
 /// the write — same connection, an older xid. It must be skipped, not taken.
 #[test]
 fn a_late_reply_to_an_earlier_call_is_skipped() {
-    let (port, _log) = fake_gateway(Box::new(|xid, proc_, _| match proc_ {
+    let host = own_loopback();
+    let (port, _log) = fake_gateway(&host, Box::new(|xid, proc_, _| match proc_ {
         CREATE_LINK => vec![record(&reply(xid, &ok_link()))],
         DEVICE_WRITE => vec![record(&reply(xid, &ok_write(6)))],
         DEVICE_READ => vec![
@@ -232,13 +237,14 @@ fn a_late_reply_to_an_earlier_call_is_skipped() {
         _ => vec![record(&reply(xid, &ok_error()))],
     }));
     let s = settings(&format!("vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\n"));
-    assert_eq!(exchange_to(&s, true, false).unwrap(), "RIGHT,ONE");
+    assert_eq!(exchange_to(&host, &s, true, false).unwrap(), "RIGHT,ONE");
 }
 
 /// A reply split across several record fragments is one reply.
 #[test]
 fn a_fragmented_reply_is_reassembled() {
-    let (port, _log) = fake_gateway(Box::new(|xid, proc_, _| {
+    let host = own_loopback();
+    let (port, _log) = fake_gateway(&host, Box::new(|xid, proc_, _| {
         let body = match proc_ {
             CREATE_LINK => ok_link(),
             DEVICE_WRITE => ok_write(6),
@@ -254,14 +260,15 @@ fn a_fragmented_reply_is_reassembled() {
         vec![first, last]
     }));
     let s = settings(&format!("vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\n"));
-    assert_eq!(exchange_to(&s, true, false).unwrap(), "SPLIT,ACROSS,FRAGMENTS");
+    assert_eq!(exchange_to(&host, &s, true, false).unwrap(), "SPLIT,ACROSS,FRAGMENTS");
 }
 
 /// A read that never comes back: the exchange ends at its deadline — and the
 /// link is STILL destroyed, which is the whole reason this client exists.
 #[test]
 fn a_read_that_never_answers_times_out_and_still_destroys_the_link() {
-    let (port, log) = fake_gateway(Box::new(|xid, proc_, _| match proc_ {
+    let host = own_loopback();
+    let (port, log) = fake_gateway(&host, Box::new(|xid, proc_, _| match proc_ {
         CREATE_LINK => vec![record(&reply(xid, &ok_link()))],
         DEVICE_WRITE => vec![record(&reply(xid, &ok_write(6)))],
         DEVICE_READ => vec![],
@@ -272,7 +279,7 @@ fn a_read_that_never_answers_times_out_and_still_destroys_the_link() {
          probe_io_timeout_ms = 100\ngateway_margin_ms = 100\ndestroy_timeout_ms = 500\n"
     ));
     let started = Instant::now();
-    let err = exchange_to(&s, true, false).unwrap_err();
+    let err = exchange_to(&host, &s, true, false).unwrap_err();
     assert!(err.is_timeout(), "{err}");
     assert!(started.elapsed() < s.probe_deadline + s.destroy_timeout, "outlived its deadline: {:?}", started.elapsed());
     assert_eq!(log.lock().unwrap().last(), Some(&DESTROY_LINK));
@@ -282,7 +289,8 @@ fn a_read_that_never_answers_times_out_and_still_destroys_the_link() {
 /// before the teardown.
 #[test]
 fn a_failed_exchange_clears_the_device_when_asked_to() {
-    let (port, log) = fake_gateway(Box::new(|xid, proc_, _| {
+    let host = own_loopback();
+    let (port, log) = fake_gateway(&host, Box::new(|xid, proc_, _| {
         let r = match proc_ {
             CREATE_LINK => ok_link(),
             DEVICE_WRITE => ok_write(6),
@@ -292,7 +300,7 @@ fn a_failed_exchange_clears_the_device_when_asked_to() {
         vec![record(&reply(xid, &r))]
     }));
     let s = settings(&format!("vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\n"));
-    let err = exchange_to(&s, true, true).unwrap_err();
+    let err = exchange_to(&host, &s, true, true).unwrap_err();
     assert_eq!(err.to_string(), "read error 17");
     assert_eq!(*log.lock().unwrap(), vec![CREATE_LINK, DEVICE_WRITE, DEVICE_READ, DEVICE_CLEAR, DESTROY_LINK]);
 }
@@ -300,11 +308,12 @@ fn a_failed_exchange_clears_the_device_when_asked_to() {
 /// A refused link has nothing to destroy, and says why in pyvisa's terms.
 #[test]
 fn a_refused_link_is_reported_and_nothing_is_destroyed() {
-    let (port, log) = fake_gateway(Box::new(|xid, _, _| {
+    let host = own_loopback();
+    let (port, log) = fake_gateway(&host, Box::new(|xid, _, _| {
         vec![record(&reply(xid, &XdrWriter::new().i32(error_code::DEVICE_NOT_ACCESSIBLE).i32(0).u32(0).u32(0).bytes()))]
     }));
     let s = settings(&format!("vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\n"));
-    let err = exchange_to(&s, true, true).unwrap_err();
+    let err = exchange_to(&host, &s, true, true).unwrap_err();
     assert!(err.suggests_stuck_lock());
     std::thread::sleep(Duration::from_millis(50));
     assert_eq!(*log.lock().unwrap(), vec![CREATE_LINK]);
@@ -313,7 +322,8 @@ fn a_refused_link_is_reported_and_nothing_is_destroyed() {
 /// A write without `?` reads nothing back.
 #[test]
 fn a_set_is_written_and_not_read() {
-    let (port, log) = fake_gateway(Box::new(|xid, proc_, _| {
+    let host = own_loopback();
+    let (port, log) = fake_gateway(&host, Box::new(|xid, proc_, _| {
         let r = match proc_ {
             CREATE_LINK => ok_link(),
             DEVICE_WRITE => ok_write(6),
@@ -322,7 +332,7 @@ fn a_set_is_written_and_not_read() {
         vec![record(&reply(xid, &r))]
     }));
     let s = settings(&format!("vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\n"));
-    assert_eq!(exchange_to(&s, false, false).unwrap(), "");
+    assert_eq!(exchange_to(&host, &s, false, false).unwrap(), "");
     assert_eq!(*log.lock().unwrap(), vec![CREATE_LINK, DEVICE_WRITE, DESTROY_LINK]);
 }
 
@@ -388,9 +398,9 @@ fn the_backoff_doubles_up_to_its_ceiling() {
 /// write when the query is `SLOW?` (at once otherwise), a read waits its
 /// io_timeout for an answer and says error 15 when none came, and
 /// device_clear empties the queue as it stands. Every procedure is logged.
-fn fake_instrument(slow: Duration) -> (u16, Arc<Mutex<Vec<u32>>>) {
+fn fake_instrument(host: &str, slow: Duration) -> (u16, Arc<Mutex<Vec<u32>>>) {
     use std::collections::VecDeque;
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let listener = TcpListener::bind((host, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let log = Arc::new(Mutex::new(Vec::new()));
     let queue: Arc<Mutex<VecDeque<Vec<u8>>>> = Arc::new(Mutex::new(VecDeque::new()));
@@ -466,14 +476,15 @@ fn fake_instrument(slow: Duration) -> (u16, Arc<Mutex<Vec<u32>>>) {
 /// then the identity.)
 #[test]
 fn an_answer_that_lands_after_its_read_gave_up_is_never_the_next_questions() {
-    let (port, log) = fake_instrument(Duration::from_millis(300));
+    let host = own_loopback();
+    let (port, log) = fake_instrument(&host, Duration::from_millis(300));
     let s = settings(&format!(
         "vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\ngateway_margin_ms = 200\ndestroy_timeout_ms = 500\n"
     ));
     let ask = |command: &str| {
         exchange(
             &Exchange {
-                host: "127.0.0.1",
+                host: &host,
                 device: "inst0",
                 command,
                 want_reply: true,
@@ -499,7 +510,8 @@ fn an_answer_that_lands_after_its_read_gave_up_is_never_the_next_questions() {
 /// owner's `write error 15` row, as the gateway would answer it.
 #[test]
 fn a_traced_exchange_says_each_wire_step_in_order() {
-    let (port, _log) = fake_gateway(Box::new(|xid, proc_, _| {
+    let host = own_loopback();
+    let (port, _log) = fake_gateway(&host, Box::new(|xid, proc_, _| {
         let r = match proc_ {
             CREATE_LINK => ok_link(),
             DEVICE_WRITE => XdrWriter::new().i32(error_code::IO_TIMEOUT).u32(0).bytes(),
@@ -509,7 +521,7 @@ fn a_traced_exchange_says_each_wire_step_in_order() {
     }));
     let s = settings(&format!("vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\n"));
     let t = crate::trace::start("retry-1", Box::new(|_| {}));
-    let err = exchange_to(&s, false, true).unwrap_err();
+    let err = exchange_to(&host, &s, false, true).unwrap_err();
     let steps = t.finish();
     assert_eq!(err.to_string(), "write error 15");
     let names: Vec<&str> = steps.iter().map(|s| s["step"].as_str().unwrap()).collect();
@@ -521,7 +533,7 @@ fn a_traced_exchange_says_each_wire_step_in_order() {
     assert_eq!(steps[1]["fallback"], true);
     assert!(steps.windows(2).all(|w| w[0]["seq"].as_u64() < w[1]["seq"].as_u64()));
     // Off again: nothing is kept for the next exchange.
-    let _ = exchange_to(&s, false, true);
+    let _ = exchange_to(&host, &s, false, true);
     assert!(!crate::trace::on());
 }
 
@@ -553,14 +565,14 @@ fn one_failing_address_backs_off_alone_and_the_gateways_other_addresses_go_on() 
     assert!(matches!(HostTurn::take_for(host, Some("gpib7,23"), soon(), strap), Err(Vxi11Error::TimedOut)));
 }
 
-/// A gateway with many connections and an ABORT CHANNEL, on 127.0.0.2: a link
+/// A gateway with many connections and an ABORT CHANNEL, on `host`: a link
 /// to `gpib7,30` writes, then its read never comes back until a device_abort
 /// arrives on the abort port (then it answers error 23, as an E5810 does);
 /// every other address answers `*IDN?` at once. Logs (connection, procedure).
-fn fake_shared_gateway() -> (u16, Arc<Mutex<Vec<(usize, u32)>>>) {
+fn fake_shared_gateway(host: &str) -> (u16, Arc<Mutex<Vec<(usize, u32)>>>) {
     use std::sync::Condvar;
-    let core = TcpListener::bind("127.0.0.2:0").unwrap();
-    let abort = TcpListener::bind("127.0.0.2:0").unwrap();
+    let core = TcpListener::bind((host, 0)).unwrap();
+    let abort = TcpListener::bind((host, 0)).unwrap();
     let (port, abort_port) = (core.local_addr().unwrap().port(), abort.local_addr().unwrap().port());
     let log = Arc::new(Mutex::new(Vec::new()));
     let aborted = Arc::new((Mutex::new(false), Condvar::new()));
@@ -638,14 +650,15 @@ fn fake_shared_gateway() -> (u16, Arc<Mutex<Vec<(usize, u32)>>>) {
 /// gpib7,6 on the same gateway is asked — and answers — inside that backoff.
 #[test]
 fn a_hung_address_is_aborted_and_isolated_the_scope_beside_it_still_answers() {
-    let (port, log) = fake_shared_gateway();
+    let host = own_loopback();
+    let (port, log) = fake_shared_gateway(&host);
     let s = Settings::from_layers(crate::settings::CONFIG_INI, &format!(
         "[visa]\nhost_min_gap_ms = 0\nhost_backoff_ms = 3000\nhost_backoff_max_ms = 3000\n\
          vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\ngateway_margin_ms = 100\ndestroy_timeout_ms = 1500\n"
     )).unwrap();
     let ask = |device: &str, budget_ms: u64| {
         exchange(&Exchange {
-            host: "127.0.0.2", device, command: "*IDN?", want_reply: true,
+            host: &host, device, command: "*IDN?", want_reply: true,
             io_timeout: Duration::from_millis(100), deadline: Instant::now() + Duration::from_millis(budget_ms),
             clear_on_failure: true,
         }, &s)
@@ -669,10 +682,10 @@ fn a_hung_address_is_aborted_and_isolated_the_scope_beside_it_still_answers() {
 
 // ── ROAD-3732: a gateway that drops every link is the gateway's fault ─────
 
-/// A gateway on 127.0.0.3 that takes every connection and closes it at once,
+/// A gateway on `host` that takes every connection and closes it at once,
 /// as when every link on an E5810 closes in the same second.
-fn fake_gateway_closing_every_link() -> u16 {
-    let listener = TcpListener::bind("127.0.0.3:0").unwrap();
+fn fake_gateway_closing_every_link(host: &str) -> u16 {
+    let listener = TcpListener::bind((host, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     std::thread::spawn(move || {
         while let Ok((conn, _)) = listener.accept() {
@@ -692,20 +705,23 @@ fn ask(host: &str, device: &str, s: &Settings) -> Result<String, Vxi11Error> {
 
 #[test]
 fn every_link_closed_by_the_gateway_blames_the_gateway_for_every_unit_and_a_hung_unit_blames_only_itself() {
-    let port = fake_gateway_closing_every_link();
+    let host = own_loopback();
+    let port = fake_gateway_closing_every_link(&host);
     // a backoff longer than the deadline: units asked after the first are
     // refused inside the GATEWAY's backoff — still the gateway's fault
     let s = Settings::from_layers(crate::settings::CONFIG_INI, &format!(
         "[visa]\nhost_min_gap_ms = 0\nhost_backoff_ms = 2000\nhost_backoff_max_ms = 2000\n\
          vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\nprobe_deadline_ms = 400\nprobe_io_timeout_ms = 100\n")).unwrap();
     for device in ["gpib7,30", "gpib7,6", "gpib7,16", "gpib7,11"] {
-        assert!(ask("127.0.0.3", device, &s).is_err(), "{device} answered a gateway that closes every link");
-        assert_eq!(take_gateway_failure().as_deref(), Some("127.0.0.3"), "{device}: not blamed on its gateway");
+        assert!(ask(&host, device, &s).is_err(), "{device} answered a gateway that closes every link");
+        assert_eq!(take_gateway_failure().as_deref(), Some(host.as_str()), "{device}: not blamed on its gateway");
         assert_eq!(take_gateway_failure(), None, "taken once");
     }
 
-    // a link made, then the unit went quiet: the unit's fault, not the gateway's
-    let (port, _log) = fake_gateway(Box::new(|xid, proc_, _| match proc_ {
+    // a link made, then the unit went quiet: the unit's fault, not the
+    // gateway's (another gateway: the first one is in its 2 s backoff)
+    let host = own_loopback();
+    let (port, _log) = fake_gateway(&host, Box::new(|xid, proc_, _| match proc_ {
         CREATE_LINK => vec![record(&reply(xid, &ok_link()))],
         DEVICE_WRITE => vec![record(&reply(xid, &ok_write(6)))],
         DEVICE_READ => vec![],
@@ -715,6 +731,6 @@ fn every_link_closed_by_the_gateway_blames_the_gateway_for_every_unit_and_a_hung
         "vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\nprobe_deadline_ms = 400\n\
          probe_io_timeout_ms = 100\ngateway_margin_ms = 100\ndestroy_timeout_ms = 500\n"
     ));
-    assert!(exchange_to(&s, true, false).unwrap_err().is_timeout());
+    assert!(exchange_to(&host, &s, true, false).unwrap_err().is_timeout());
     assert_eq!(take_gateway_failure(), None, "a hung unit is not its gateway's fault");
 }

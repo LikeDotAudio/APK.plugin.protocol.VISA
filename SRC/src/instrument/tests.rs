@@ -3,6 +3,7 @@
 //! Unit tests for [`crate::instrument`].
 
 use super::*;
+use crate::test_hosts::own_loopback;
 
 #[test]
 fn resources_name_their_transport() {
@@ -79,7 +80,8 @@ fn an_unsupported_resource_is_an_error_record_not_silence() {
 /// terminated, and the reply is read to its first newline.
 #[test]
 fn a_socket_query_is_one_line_each_way() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = own_loopback();
+    let listener = std::net::TcpListener::bind((host.as_str(), 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let (mut conn, _) = listener.accept().unwrap();
@@ -93,7 +95,7 @@ fn a_socket_query_is_one_line_each_way() {
         got
     });
     let s = crate::settings::Settings::from_ini(crate::settings::CONFIG_INI).unwrap();
-    let reply = probe_idn(&format!("TCPIP::127.0.0.1::{port}::SOCKET"), &s);
+    let reply = probe_idn(&format!("TCPIP::{host}::{port}::SOCKET"), &s);
     assert_eq!(server.join().unwrap(), b"*IDN?\n");
     assert_eq!(reply["model"], "DS1054Z");
     assert_eq!(reply["raw_idn"], "RIGOL TECHNOLOGIES,DS1054Z,DS1ZA000,00.04.04");
@@ -103,7 +105,8 @@ fn a_socket_query_is_one_line_each_way() {
 /// it; an instrument that answers nothing is an `Err`, not an empty queue.
 #[test]
 fn a_refusal_is_read_back_from_the_error_queue() {
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let host = own_loopback();
+    let listener = std::net::TcpListener::bind((host.as_str(), 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = std::thread::spawn(move || {
         let mut asked = Vec::new();
@@ -121,23 +124,23 @@ fn a_refusal_is_read_back_from_the_error_queue() {
         asked
     });
     let s = crate::settings::Settings::from_ini(crate::settings::CONFIG_INI).unwrap();
-    let q = read_error_queue(&format!("TCPIP::127.0.0.1::{port}::SOCKET"), &s).unwrap();
+    let q = read_error_queue(&format!("TCPIP::{host}::{port}::SOCKET"), &s).unwrap();
     assert_eq!(q, vec!["-113,\"Undefined header\"", "-221,\"Settings conflict\""]);
     assert!(server.join().unwrap().iter().all(|c| c == &format!("{}\n", s.error_query)));
 
     // Nothing listening: the error query fails too, and says so.
-    let dead = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead = std::net::TcpListener::bind((host.as_str(), 0)).unwrap();
     let port = dead.local_addr().unwrap().port();
     drop(dead);
-    assert!(read_error_queue(&format!("TCPIP::127.0.0.1::{port}::SOCKET"), &s).is_err());
+    assert!(read_error_queue(&format!("TCPIP::{host}::{port}::SOCKET"), &s).is_err());
 }
 
 /// A raw-socket instrument whose OUTPUT QUEUE outlives its connections:
 /// `SLOW?` answers `slow` after it is asked (anything else at once), and an
 /// answer goes to the connection open when it lands — or, none being open,
 /// waits for the next one and is sent the moment it connects.
-fn slow_socket_instrument(slow: Duration) -> u16 {
-    slow_socket_instrument_on("127.0.0.2", slow).0
+fn slow_socket_instrument(host: &str, slow: Duration) -> u16 {
+    slow_socket_instrument_on(host, slow).0
 }
 
 /// The same instrument with a Keysight-style LAN CONTROL CONNECTION: `DCL\n`
@@ -177,8 +180,9 @@ type FakeState = std::sync::Arc<std::sync::Mutex<(std::collections::VecDeque<Vec
 fn slow_socket_instrument_on(host: &str, slow: Duration) -> (u16, FakeState) {
     use std::collections::VecDeque;
     use std::sync::{Arc, Mutex};
-    // 127.0.0.2: its own host's turn, so these slow exchanges never hold
-    // up the other loopback tests' (the turn is per host).
+    // `host` is the test's own loopback address (ROAD-3779): its own host's
+    // turn, so these slow exchanges never hold up the other tests' (the turn
+    // is per host).
     let listener = std::net::TcpListener::bind((host, 0)).unwrap();
     let port = listener.local_addr().unwrap().port();
     // (answers waiting, the open connection's number or 0, DCLs so far)
@@ -240,8 +244,8 @@ fn slow_socket_instrument_on(host: &str, slow: Duration) -> (u16, FakeState) {
     (port, returned)
 }
 
-fn ask_socket(port: u16, command: &str, s: &Settings) -> Result<String, String> {
-    socket_exchange("127.0.0.2", port, command, true, Duration::from_millis(100), Instant::now() + Duration::from_secs(3), s)
+fn ask_socket(host: &str, port: u16, command: &str, s: &Settings) -> Result<String, String> {
+    socket_exchange(host, port, command, true, Duration::from_millis(100), Instant::now() + Duration::from_secs(3), s)
 }
 
 /// ROAD-3610, a slow answer: the read that timed out keeps reading for
@@ -249,10 +253,11 @@ fn ask_socket(port: u16, command: &str, s: &Settings) -> Result<String, String> 
 /// for it — never left for the next connection.
 #[test]
 fn a_socket_query_answered_late_is_read_by_the_one_that_asked() {
-    let port = slow_socket_instrument(Duration::from_millis(300));
+    let host = own_loopback();
+    let port = slow_socket_instrument(&host, Duration::from_millis(300));
     let s = Settings::from_layers(crate::settings::CONFIG_INI, "[visa]\nlate_answer_grace_ms = 600\n").unwrap();
-    assert_eq!(ask_socket(port, "SLOW?", &s).unwrap(), "SLOW-ANSWER");
-    assert_eq!(ask_socket(port, "*IDN?", &s).unwrap(), "FAKE,33210A,MY0,1");
+    assert_eq!(ask_socket(&host, port, "SLOW?", &s).unwrap(), "SLOW-ANSWER");
+    assert_eq!(ask_socket(&host, port, "*IDN?", &s).unwrap(), "FAKE,33210A,MY0,1");
 }
 
 /// ROAD-3610, an answer later still: past the grace too, it lands in the
@@ -260,12 +265,13 @@ fn a_socket_query_answered_late_is_read_by_the_one_that_asked() {
 /// it before writing, so `*IDN?` reads the identity, not `SLOW-ANSWER`.
 #[test]
 fn an_answer_left_in_the_queue_is_flushed_before_the_next_socket_question() {
-    let port = slow_socket_instrument(Duration::from_millis(300));
+    let host = own_loopback();
+    let port = slow_socket_instrument(&host, Duration::from_millis(300));
     let s = Settings::from_layers(crate::settings::CONFIG_INI, "[visa]\nlate_answer_grace_ms = 50\n").unwrap();
-    assert!(ask_socket(port, "SLOW?", &s).is_err());
+    assert!(ask_socket(&host, port, "SLOW?", &s).is_err());
     std::thread::sleep(Duration::from_millis(400)); // landed, nobody connected: queued
-    assert_eq!(ask_socket(port, "*IDN?", &s).unwrap(), "FAKE,33210A,MY0,1", "the late answer was taken as this one's");
-    assert_eq!(ask_socket(port, "*IDN?", &s).unwrap(), "FAKE,33210A,MY0,1");
+    assert_eq!(ask_socket(&host, port, "*IDN?", &s).unwrap(), "FAKE,33210A,MY0,1", "the late answer was taken as this one's");
+    assert_eq!(ask_socket(&host, port, "*IDN?", &s).unwrap(), "FAKE,33210A,MY0,1");
 }
 
 /// ROAD-3673: a unit whose model declares a LAN control port is sent DCL
@@ -274,9 +280,10 @@ fn an_answer_left_in_the_queue_is_flushed_before_the_next_socket_question() {
 /// flush it. The DCL is in the trace.
 #[test]
 fn a_socket_query_that_gives_up_sends_dcl_on_the_control_port() {
+    let host = own_loopback();
     use std::sync::atomic::Ordering;
-    let (port, control, dcls) = slow_socket_instrument_with_control("127.0.0.3", Duration::from_millis(300));
-    let resource = format!("TCPIP::127.0.0.3::{port}::SOCKET");
+    let (port, control, dcls) = slow_socket_instrument_with_control(&host, Duration::from_millis(300));
+    let resource = format!("TCPIP::{host}::{port}::SOCKET");
     learn_control_port(&resource, Some(control));
     let s = Settings::from_layers(crate::settings::CONFIG_INI, "[visa]\nlate_answer_grace_ms = 50\n").unwrap();
     let t = crate::trace::start("road-3673", Box::new(|_| {}));
@@ -300,17 +307,18 @@ fn a_socket_query_that_gives_up_sends_dcl_on_the_control_port() {
 /// is tried (no second connection), the grace and the next flush only.
 #[test]
 fn a_model_without_a_control_port_is_never_sent_dcl() {
+    let host = own_loopback();
     use std::sync::atomic::Ordering;
-    let (port, _control, dcls) = slow_socket_instrument_with_control("127.0.0.4", Duration::from_millis(300));
-    let resource = format!("TCPIP::127.0.0.4::{port}::SOCKET");
+    let (port, _control, dcls) = slow_socket_instrument_with_control(&host, Duration::from_millis(300));
+    let resource = format!("TCPIP::{host}::{port}::SOCKET");
     learn_model(&resource, "33220A"); // knownDevices.json declares none for it
     let s = Settings::from_layers(crate::settings::CONFIG_INI, "[visa]\nlate_answer_grace_ms = 50\n").unwrap();
     assert!(write_bytes_within(&resource, "SLOW?", Duration::from_millis(100), &s).is_err());
     std::thread::sleep(Duration::from_millis(400));
     assert_eq!(write_bytes_within(&resource, "*IDN?", Duration::from_millis(500), &s).map(|r| vxi11::decode_reply(&r)).unwrap(), "FAKE,33210A,MY0,1");
     assert_eq!(dcls.load(Ordering::SeqCst), 0);
-    learn_model("TCPIP::127.0.0.4::INSTR", "33220A"); // a VXI-11 resource is never remembered
-    assert_eq!(socket_control_port("127.0.0.4", port), None);
+    learn_model(&format!("TCPIP::{host}::INSTR"), "33220A"); // a VXI-11 resource is never remembered
+    assert_eq!(socket_control_port(&host, port), None);
 }
 
 /// 🐞 RETRY WITH DEBUG: a traced socket query says the flush, the bytes
@@ -318,10 +326,11 @@ fn a_model_without_a_control_port_is_never_sent_dcl() {
 /// and write_bytes_within names the link it went over.
 #[test]
 fn a_traced_socket_query_says_flush_write_reads_and_its_link() {
-    let port = slow_socket_instrument(Duration::from_millis(0));
+    let host = own_loopback();
+    let port = slow_socket_instrument(&host, Duration::from_millis(0));
     let s = Settings::from_ini(crate::settings::CONFIG_INI).unwrap();
     let t = crate::trace::start("retry-2", Box::new(|_| {}));
-    let raw = write_bytes_within(&format!("TCPIP::127.0.0.2::{port}::SOCKET"), "*IDN?", Duration::from_millis(500), &s).unwrap();
+    let raw = write_bytes_within(&format!("TCPIP::{host}::{port}::SOCKET"), "*IDN?", Duration::from_millis(500), &s).unwrap();
     let steps = t.finish();
     assert_eq!(vxi11::decode_reply(&raw), "FAKE,33210A,MY0,1");
     let names: Vec<&str> = steps.iter().map(|s| s["step"].as_str().unwrap()).collect();
@@ -331,7 +340,7 @@ fn a_traced_socket_query_says_flush_write_reads_and_its_link() {
         assert!(names.contains(&want), "{want} missing from {names:?}");
     }
     assert_eq!(steps[0]["transport"], "socket");
-    assert_eq!(steps[0]["link"], format!("socket:127.0.0.2:{port}"));
+    assert_eq!(steps[0]["link"], format!("socket:{host}:{port}"));
     let wrote = steps.iter().find(|s| s["step"] == "socket_write").unwrap();
     assert_eq!(wrote["wire"], "*IDN?\\n");
     assert_eq!(steps.last().unwrap()["ok"], true);

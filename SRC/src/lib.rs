@@ -44,3 +44,5 @@ pub use apkaudio_bench::device_doc;
 pub mod self_test;
 /// THE HOUR — the retained `Time/Hour` document, read: which phase holds what.
 pub mod the_hour;
+#[cfg(test)]
+mod test_hosts;
