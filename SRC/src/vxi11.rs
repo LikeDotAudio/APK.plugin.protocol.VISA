@@ -260,6 +260,11 @@ impl HostTurn {
             }
             // A host (or address) still quiet past the deadline is not worth waiting for.
             if quiet_until.is_some_and(|t| t >= deadline) {
+                // Quiet because the GATEWAY failed (its backoff, not this
+                // address's): the gateway is to blame for this one too.
+                if pace.failures > 0 && pace.free_at.filter(|t| *t > now) == quiet_until {
+                    blame_gateway(host);
+                }
                 return Err(Vxi11Error::TimedOut);
             }
             let left = remaining(deadline);
@@ -318,6 +323,30 @@ impl Drop for HostTurn {
     }
 }
 
+// ── whose failure was it: the gateway's ──────────────────────────────────
+//
+// ONE GATEWAY TICKET, NOT ONE PER UNIT (ROAD-3732). An exchange that failed
+// because of its GATEWAY — no connection, no link, the connection closed, or
+// refused inside the gateway's backoff after such a failure — says so here,
+// per thread (a write worker runs its exchange on its own thread), so the
+// worker files the failure against the gateway instead of calling the unit
+// "not answering". The same classification the backoff uses (`HostTurn::failed`).
+
+thread_local! {
+    static GATEWAY_FAILED: std::cell::RefCell<Option<String>> = const { std::cell::RefCell::new(None) };
+}
+
+fn blame_gateway(host: &str) {
+    GATEWAY_FAILED.with(|g| *g.borrow_mut() = Some(host.to_ascii_lowercase()));
+}
+
+/// The gateway THIS THREAD's last exchange failed on (it, not the unit behind
+/// it, was to blame), or None — taken: a second call says None. Read it right
+/// after the exchange, before anything else runs one on this thread.
+pub fn take_gateway_failure() -> Option<String> {
+    GATEWAY_FAILED.with(|g| g.borrow_mut().take())
+}
+
 /// Why an exchange did not produce an answer.
 #[derive(Debug)]
 pub enum Vxi11Error {
@@ -340,7 +369,10 @@ impl std::fmt::Display for Vxi11Error {
         match self {
             Vxi11Error::Io(e) => write!(f, "{e}"),
             Vxi11Error::TimedOut => write!(f, "timed out"),
-            Vxi11Error::Stopped => write!(f, "terminated (link closed)"),
+            // OUR stop, never the gateway's: every exchange in flight when the
+            // plugin restarts ends with this (2026-11-12 01:44:09 UTC, 30 at once
+            // on 44.44.44.222, read as the gateway dropping its links).
+            Vxi11Error::Stopped => write!(f, "abandoned — the VISA plugin is stopping (link closed by us)"),
             Vxi11Error::Closed => write!(f, "gateway closed the connection"),
             Vxi11Error::Rpc(why) => write!(f, "rpc: {why}"),
             Vxi11Error::Device { op, code } => write!(f, "{op} error {code}"),
@@ -905,6 +937,7 @@ pub fn exchange(x: &Exchange<'_>, s: &Settings) -> Result<String, Vxi11Error> {
 /// the only way a binary block (a screen image, a binary trace) survives,
 /// because [`decode_reply`] drops every byte that is not UTF-8.
 pub fn exchange_bytes(x: &Exchange<'_>, s: &Settings) -> Result<Vec<u8>, Vxi11Error> {
+    GATEWAY_FAILED.with(|g| *g.borrow_mut() = None);
     let Some(_counted) = InFlight::enter() else { return Err(Vxi11Error::Stopped) };
     let asked = Instant::now();
     let turn = HostTurn::take_for(x.host, Some(x.device), x.deadline, Strap::of(s));   // one exchange per gateway, strapped; backoff per address: see `HostTurn`
@@ -919,7 +952,10 @@ pub fn exchange_bytes(x: &Exchange<'_>, s: &Settings) -> Result<Vec<u8>, Vxi11Er
         // The link was made, then THIS ADDRESS went quiet: only it backs off.
         Err(Vxi11Error::TimedOut | Vxi11Error::Io(_)) if linked => turn.address_failed(),
         // No connection, no link, or the gateway closed us: the gateway backs off.
-        Err(_) => turn.failed(),
+        Err(_) => {
+            turn.failed();
+            blame_gateway(x.host);
+        }
     }
     result
 }

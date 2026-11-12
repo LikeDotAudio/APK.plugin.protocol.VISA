@@ -666,3 +666,55 @@ fn a_hung_address_is_aborted_and_isolated_the_scope_beside_it_still_answers() {
     assert!(matches!(ask("gpib7,30", 600), Err(Vxi11Error::TimedOut)));
     assert_eq!(log.lock().unwrap().len(), before, "nothing was sent to the address in its backoff");
 }
+
+// ── ROAD-3732: a gateway that drops every link is the gateway's fault ─────
+
+/// A gateway on 127.0.0.3 that takes every connection and closes it at once,
+/// as when every link on an E5810 closes in the same second.
+fn fake_gateway_closing_every_link() -> u16 {
+    let listener = TcpListener::bind("127.0.0.3:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    std::thread::spawn(move || {
+        while let Ok((conn, _)) = listener.accept() {
+            drop(conn);
+        }
+    });
+    port
+}
+
+fn ask(host: &str, device: &str, s: &Settings) -> Result<String, Vxi11Error> {
+    exchange(
+        &Exchange { host, device, command: "*IDN?", want_reply: true, io_timeout: s.probe_io_timeout,
+                    deadline: Instant::now() + s.probe_deadline, clear_on_failure: true },
+        s,
+    )
+}
+
+#[test]
+fn every_link_closed_by_the_gateway_blames_the_gateway_for_every_unit_and_a_hung_unit_blames_only_itself() {
+    let port = fake_gateway_closing_every_link();
+    // a backoff longer than the deadline: units asked after the first are
+    // refused inside the GATEWAY's backoff — still the gateway's fault
+    let s = Settings::from_layers(crate::settings::CONFIG_INI, &format!(
+        "[visa]\nhost_min_gap_ms = 0\nhost_backoff_ms = 2000\nhost_backoff_max_ms = 2000\n\
+         vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\nprobe_deadline_ms = 400\nprobe_io_timeout_ms = 100\n")).unwrap();
+    for device in ["gpib7,30", "gpib7,6", "gpib7,16", "gpib7,11"] {
+        assert!(ask("127.0.0.3", device, &s).is_err(), "{device} answered a gateway that closes every link");
+        assert_eq!(take_gateway_failure().as_deref(), Some("127.0.0.3"), "{device}: not blamed on its gateway");
+        assert_eq!(take_gateway_failure(), None, "taken once");
+    }
+
+    // a link made, then the unit went quiet: the unit's fault, not the gateway's
+    let (port, _log) = fake_gateway(Box::new(|xid, proc_, _| match proc_ {
+        CREATE_LINK => vec![record(&reply(xid, &ok_link()))],
+        DEVICE_WRITE => vec![record(&reply(xid, &ok_write(6)))],
+        DEVICE_READ => vec![],
+        _ => vec![record(&reply(xid, &ok_error()))],
+    }));
+    let s = settings(&format!(
+        "vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\nprobe_deadline_ms = 400\n\
+         probe_io_timeout_ms = 100\ngateway_margin_ms = 100\ndestroy_timeout_ms = 500\n"
+    ));
+    assert!(exchange_to(&s, true, false).unwrap_err().is_timeout());
+    assert_eq!(take_gateway_failure(), None, "a hung unit is not its gateway's fault");
+}

@@ -5,7 +5,7 @@
 
 use apkaudio_visa::settings::settings;
 
-use super::diagnose::diagnose_failure;
+use super::diagnose::{diagnose_failure, gateway_diagnosis};
 use super::queue::WriteQueue;
 use super::red_flag;
 use super::reply::{publish_reply_with, Answer};
@@ -252,6 +252,21 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
                 // unreachable. So `/Read` is left alone and only `/Reply`,
                 // which is an event and not state, carries it.
                 Err(why) => {
+                    // WHOSE FAULT FIRST (ROAD-3732). Read before anything else
+                    // runs an exchange on this thread.
+                    let gateway = apkaudio_visa::vxi11::take_gateway_failure();
+                    if apkaudio_visa::vxi11::stopping() {
+                        // OURS: the plugin is stopping (a restart, a rebuild).
+                        // Nothing is wrong with the unit — no error query, no
+                        // clear, no count, no red flag. 2026-11-12 01:44:09 UTC
+                        // a rebuild ended 30 exchanges on 44.44.44.222 at once
+                        // and each unit got an "is not answering" ticket.
+                        let said = format!("{why} — not the instrument: nothing asked or cleared, no red flag; ask again once the plugin is back");
+                        eprintln!("      🛑 [VISA MQTT] {} -> {}", resource_name, said);
+                        publish_reply_with(mqtt_client_worker, &topic_prefix, &resource_name, &payload,
+                                           Err(&said), &[("stopped", true.into()), elapsed_ms]);
+                        return;
+                    }
                     eprintln!("      ⚠️ [VISA MQTT] {} -> ERROR: {}", resource_name, why);
                     let in_row = {
                         let mut f = failures.lock().unwrap();
@@ -262,7 +277,10 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
                     // CHECKED: the instrument is asked why (its error queue).
                     apkaudio_visa::trace::step("diagnose", || serde_json::json!({"failures_in_row": in_row,
                         "why": "the command failed: the instrument is asked why (its error queue)"}));
-                    let d = diagnose_failure(&resource_name, &command, in_row, settings());
+                    let d = match &gateway {
+                        Some(gw) => gateway_diagnosis(gw, &resource_name, in_row),
+                        None => diagnose_failure(&resource_name, &command, in_row, settings()),
+                    };
                     apkaudio_visa::trace::step("diagnosis", || serde_json::json!({"reason": d.reason, "cleared": d.cleared,
                         "instrument_errors": d.queue.as_ref().ok(), "error_queue_unread": d.queue.as_ref().err()}));
                     if d.cleared {
@@ -275,14 +293,21 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
                     // LOGGED and FLAGGED: 🚩 here, red_flag on /Reply (the ticket).
                     let mut fields = d.fields();
                     fields.push(elapsed_ms.clone());
+                    if let Some(gw) = &gateway {
+                        fields.push(("gateway_failed", gw.as_str().into()));
+                    }
                     if let Some(flag) = red_flag::assess(&command, elapsed, Some(&said), settings()) {
+                        let flag = match &gateway { Some(gw) => red_flag::on_gateway(flag, gw), None => flag };
                         say_flag(&resource_name, &command, &flag);
                         fields.push(("red_flag", flag));
                     }
                     publish_reply_with(mqtt_client_worker, &topic_prefix, &resource_name, &payload,
                                        Err(&said), &fields);
                     let limit = settings().silent_failures_before_hold;
-                    if d.queue.is_err() && !d.cleared && limit > 0 && in_row >= limit {
+                    // Not for a gateway failure: the gateway's own backoff
+                    // already refuses at once, and the hold would say the UNIT
+                    // is not answering.
+                    if gateway.is_none() && d.queue.is_err() && !d.cleared && limit > 0 && in_row >= limit {
                         let dropped = hold(held, write_queue, &resource_name, std::time::Instant::now());
                         eprintln!("      ⛔ [VISA MQTT] {} held — {} failures in a row, nothing answering; {} queued job(s) answered, not sent",
                                   resource_name, in_row, dropped.len());

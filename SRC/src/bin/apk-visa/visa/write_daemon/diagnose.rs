@@ -27,6 +27,21 @@ impl Diagnosis {
     }
 }
 
+/// After a Write that failed on its GATEWAY (`vxi11::take_gateway_failure`):
+/// no connection, no link, the connection closed, or refused inside the
+/// gateway's backoff. The unit behind it was never reached, so it is not asked
+/// for its error queue (that would go through the same gateway) and nothing
+/// is cleared — and it is not called "not answering" (ROAD-3732).
+pub(super) fn gateway_diagnosis(gateway: &str, resource: &str, in_row: u32) -> Diagnosis {
+    Diagnosis {
+        reason: format!("the gateway {gateway} failed, not {resource}: the unit was not reached — \
+                         its error queue not asked, nothing cleared"),
+        queue: Err(format!("not asked: the gateway {gateway} failed")),
+        in_row,
+        cleared: false,
+    }
+}
+
 /// After a failed Write: drain the error queue, and when `in_row` has reached
 /// `failures_before_clear`, send `clear_command`.
 ///
@@ -66,4 +81,18 @@ pub(super) fn diagnose_failure(resource: &str, command: &str, in_row: u32, s: &a
         }
     }
     Diagnosis { reason, queue, in_row, cleared }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_gateway_failure_names_the_gateway_and_never_says_the_instrument_is_not_answering() {
+        let d = gateway_diagnosis("44.44.44.222", "TCPIP::44.44.44.222::gpib7,30::INSTR", 1);
+        assert!(d.reason.contains("the gateway 44.44.44.222 failed"), "{}", d.reason);
+        assert!(!d.reason.contains("not answering"), "{}", d.reason);
+        assert!(!d.cleared);
+        assert!(d.queue.is_err());
+    }
 }

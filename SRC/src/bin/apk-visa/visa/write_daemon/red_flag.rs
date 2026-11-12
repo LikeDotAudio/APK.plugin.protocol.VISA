@@ -43,6 +43,16 @@ pub(super) fn assess(command: &str, elapsed: Duration, error: Option<&str>,
     }))
 }
 
+/// File `flag` against its GATEWAY, not the unit (ROAD-3732): the OS API's
+/// ticket book keeps every unit's flag with `scope: gateway` on ONE ticket for
+/// that gateway (`red_flags.py`), so a gateway that drops every link at once
+/// is one ticket that counts them, not one "not answering" ticket per unit.
+pub(super) fn on_gateway(mut flag: serde_json::Value, gateway: &str) -> serde_json::Value {
+    flag["scope"] = "gateway".into();
+    flag["gateway"] = gateway.into();
+    flag
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -75,5 +85,15 @@ mod tests {
         assert_eq!(f["kind"], "failed");
         assert_eq!(f["why"], "timed out — error queue empty");
         assert_eq!(f["slow"], false);
+    }
+
+    #[test]
+    fn a_gateway_failure_is_flagged_on_the_gateway() {
+        let f = assess(":VOLT?", Duration::from_millis(3), Some("gateway closed the connection"), settings()).unwrap();
+        let f = on_gateway(f, "44.44.44.222");
+        assert_eq!(f["scope"], "gateway");
+        assert_eq!(f["gateway"], "44.44.44.222");
+        assert_eq!(f["kind"], "failed");
+        assert_eq!(f["code"], "visa_command_failed");
     }
 }
