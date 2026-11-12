@@ -49,5 +49,18 @@ Verified: `cargo test -p apkaudio-visa` in `DISCOVERY.Engine/SRC` — 81 lib + 1
 - **SDK repinned to `sdk-v0.7`** (c7a1dcf) — `SRC/Cargo.toml` takes the runner and contracts, and `.github/workflows/ci.yml` calls `plugin-ci.yml`, at the same tag; it ships `docker/plugin-volumes.yml`, so plugin CI's standalone compose check resolves. Verified 2026-10-31: `git archive HEAD` alone, `cargo test` against GitHub — 81 lib + 16 bin tests pass; plugin-ci's compose step reproduced (`plugin-base.yml` + `plugin-volumes.yml` from `sdk-v0.7`, `docker compose config -q`) passes.
 - **SDK `sdk-v0.9`** (PLAN-3432.01) — `SRC/Cargo.toml` takes the SDK at `tag = "sdk-v0.9"`; `.github/workflows/ci.yml` calls `plugin-ci.yml@sdk-v0.9`. Verified 2026-10-31: the tree alone (`git archive`, no `.cargo` patch) against GitHub, `cargo test --workspace --locked` in `SRC` — 97 pass; one `apkaudio-contracts` in the lock.
 
+## Delivered 2026-11-11 – 2026-11-12
+
+From this repository's own commits (the commit message is the record):
+
+- fix(visa): a /Write may carry its asker's id and its /Reply says it back (ROAD-3616) (`c52d867`)
+- feat(visa): opt-in per-job exchange trace for 🐞 Retry with debug (`faa396d`)
+- fix(visa): a socket query that gives up sends DCL on its model's LAN control port (ROAD-3673) (`0c1e3e0`)
+- fix(visa): one holder per serial port — the boot scan waits for the write daemon's exchange instead of racing its open (ROAD-3712) (`67f825e`)
+- fix(visa): one hung GPIB address no longer darkens its gateway — per-address backoff, device_abort on the abort channel (ROAD-3723) (`22baf36`)
+- fix(visa): a restart is not the instrument, a dead gateway is one gateway ticket (ROAD-3732) (`7f47983`)
+- pin sdk-v2.4 (ROAD-3731: contracts 2.4.0 published) (`f8f39c7`)
+- ROAD-3731: error/warn prints go through apk_plugin_runner::elog! (31 lines) so they reach System/Log/<token>/<level> (`bd05438`)
+
 ## Releases
 - **Released `2.0.0`, tag `v2.0.0`** (2026-11-01, ROAD-3452, the owner's V2) — on `sdk-v2.0` (contracts 2.0.0); every manifest says 2.0.0; GitHub release `v2.0.0`.
