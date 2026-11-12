@@ -507,6 +507,13 @@ fn socket_exchange_bytes(
         if left.is_zero() {
             crate::trace::step("socket_read", || json!({"ok": false, "error": "timed out", "after_ms": crate::trace::ms_since(asked),
                 "bytes_so_far": reply.len(), "partial": crate::trace::show(&reply)}));
+            // GIVING UP CLEARS THE UNIT when its model declares a LAN control
+            // connection (ROAD-3673): DCL there empties its output queue, so an
+            // answer later than the grace is never read by the next question.
+            // A unit without one keeps the grace and the next one's flush.
+            if let Some(control) = socket_control_port(host, port) {
+                socket_device_clear(host, control, s);
+            }
             return Err(Vxi11Error::TimedOut.to_string());
         }
         let _ = stream.set_read_timeout(Some(left.min(s.stop_poll)));
@@ -540,6 +547,84 @@ fn socket_exchange_bytes(
     // An answered exchange is the evidence this agent is serving (ROAD-3478).
     apk_plugin_runner::loopback::packet_received();
     Ok(reply_bytes(reply))
+}
+
+/// The LAN control port of the unit at each raw-socket link, from its
+/// model's `lan_control_port` in knownDevices.json once it has identified
+/// (ROAD-3673). Keyed by [`link_key`]; a link absent here has none.
+fn socket_controls() -> &'static std::sync::Mutex<std::collections::HashMap<String, u16>> {
+    static CONTROLS: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<String, u16>>> = std::sync::OnceLock::new();
+    CONTROLS.get_or_init(Default::default)
+}
+
+/// `model` identified at `resource`: a raw-socket resource whose model
+/// declares a LAN control port gets it remembered, so a query there that
+/// gives up sends DCL to it. Any other resource or model: nothing.
+pub fn learn_model(resource: &str, model: &str) {
+    if matches!(parse_resource(resource), Resource::Socket { .. }) {
+        learn_control_port(resource, crate::known_devices::lan_control_port(model));
+    }
+}
+
+/// Remember (or, with `None`, forget) the control port of the unit at `resource`.
+pub fn learn_control_port(resource: &str, control: Option<u16>) {
+    let key = link_key(resource);
+    let mut map = socket_controls().lock().unwrap_or_else(|e| e.into_inner());
+    match control {
+        Some(port) => { map.insert(key, port); }
+        None => { map.remove(&key); }
+    }
+}
+
+fn socket_control_port(host: &str, port: u16) -> Option<u16> {
+    let key = format!("socket:{}:{port}", host.to_ascii_lowercase());
+    socket_controls().lock().unwrap_or_else(|e| e.into_inner()).get(&key).copied()
+}
+
+/// DEVICE CLEAR over a Keysight LAN unit's control connection: connect to
+/// `control`, send `DCL\n`, and read for the `DCL` it says back when the clear
+/// is done — one round trip inside `destroy_timeout`, the budget every other
+/// clear has. Said in the log and the trace; a clear that fails is reported,
+/// never the exchange's error (that is the timeout it is cleaning up after).
+fn socket_device_clear(host: &str, control: u16, s: &Settings) -> bool {
+    let started = Instant::now();
+    let outcome = (|| -> Result<String, String> {
+        let addr = std::net::ToSocketAddrs::to_socket_addrs(&(host, control))
+            .ok()
+            .and_then(|mut a| a.next())
+            .ok_or_else(|| format!("{host}: no address"))?;
+        let mut c = TcpStream::connect_timeout(&addr, s.connect_timeout.min(s.destroy_timeout)).map_err(|e| e.to_string())?;
+        let _ = c.set_nodelay(true);
+        let _ = c.set_write_timeout(Some(s.destroy_timeout));
+        c.write_all(b"DCL\n").map_err(|e| e.to_string())?;
+        let until = started + s.destroy_timeout;
+        let mut said = Vec::new();
+        let mut chunk = [0u8; 64];
+        while !said.contains(&b'\n') {
+            let left = vxi11::remaining(until);
+            if left.is_zero() {
+                return Err(format!("no DCL back in {} ms (said {:?})", s.destroy_timeout.as_millis(), String::from_utf8_lossy(&said)));
+            }
+            let _ = c.set_read_timeout(Some(left.min(s.stop_poll)));
+            match c.read(&mut chunk) {
+                Ok(0) => return Err("closed before saying DCL".into()),
+                Ok(n) => said.extend_from_slice(&chunk[..n]),
+                Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut | std::io::ErrorKind::Interrupted) => {}
+                Err(e) => return Err(e.to_string()),
+            }
+        }
+        Ok(String::from_utf8_lossy(&said).trim().to_string())
+    })();
+    let ok = matches!(&outcome, Ok(said) if said.eq_ignore_ascii_case("DCL"));
+    crate::trace::step("dcl", || json!({"control": format!("{host}:{control}"), "ms": crate::trace::ms_since(started), "ok": ok,
+        "said": outcome.as_ref().ok(), "error": outcome.as_ref().err(),
+        "why": "the query gave up: DCL on the model's LAN control connection empties the unit's output queue, so its late answer is not read by the next question"}));
+    match &outcome {
+        Ok(_) if ok => eprintln!("      🧽 [VISA] {host}:{control}: DCL on the control connection after a socket query gave up"),
+        Ok(said) => eprintln!("      ⚠️ [VISA] {host}:{control}: DCL sent, the unit said {said:?} rather than DCL"),
+        Err(e) => eprintln!("      ⚠️ [VISA] {host}:{control}: DCL on the control connection failed — {e}"),
+    }
+    ok
 }
 
 /// Read and return whatever is already waiting on a fresh socket, until it
@@ -801,14 +886,53 @@ mod tests {
     /// answer goes to the connection open when it lands — or, none being open,
     /// waits for the next one and is sent the moment it connects.
     fn slow_socket_instrument(slow: Duration) -> u16 {
+        slow_socket_instrument_on("127.0.0.2", slow).0
+    }
+
+    /// The same instrument with a Keysight-style LAN CONTROL CONNECTION: `DCL\n`
+    /// there empties its output queue (a slow answer still on its way is
+    /// dropped too) and says `DCL\n` back. Returns (data port, control port,
+    /// how many DCLs it has had).
+    fn slow_socket_instrument_with_control(host: &str, slow: Duration) -> (u16, u16, std::sync::Arc<std::sync::atomic::AtomicU32>) {
+        use std::sync::atomic::{AtomicU32, Ordering};
+        let (port, state) = slow_socket_instrument_on(host, slow);
+        let control = std::net::TcpListener::bind((host, 0)).unwrap();
+        let control_port = control.local_addr().unwrap().port();
+        let dcls = std::sync::Arc::new(AtomicU32::new(0));
+        let counted = dcls.clone();
+        std::thread::spawn(move || {
+            for conn in control.incoming() {
+                let Ok(mut conn) = conn else { return };
+                let mut line = Vec::new();
+                let mut b = [0u8; 1];
+                while let Ok(1) = conn.read(&mut b) {
+                    line.push(b[0]);
+                    if line == b"DCL\n" {
+                        let mut st = state.lock().unwrap();
+                        st.0.clear();
+                        st.2 += 1;
+                        counted.fetch_add(1, Ordering::SeqCst);
+                        let _ = conn.write_all(b"DCL\n");
+                        line.clear();
+                    }
+                }
+            }
+        });
+        (port, control_port, dcls)
+    }
+
+    type FakeState = std::sync::Arc<std::sync::Mutex<(std::collections::VecDeque<Vec<u8>>, u32, u32)>>;
+
+    fn slow_socket_instrument_on(host: &str, slow: Duration) -> (u16, FakeState) {
         use std::collections::VecDeque;
         use std::sync::{Arc, Mutex};
         // 127.0.0.2: its own host's turn, so these slow exchanges never hold
         // up the other loopback tests' (the turn is per host).
-        let listener = std::net::TcpListener::bind("127.0.0.2:0").unwrap();
+        let listener = std::net::TcpListener::bind((host, 0)).unwrap();
         let port = listener.local_addr().unwrap().port();
-        // (answers waiting, the open connection's number, or 0)
-        let state: Arc<Mutex<(VecDeque<Vec<u8>>, u32)>> = Arc::new(Mutex::new((VecDeque::new(), 0)));
+        // (answers waiting, the open connection's number or 0, DCLs so far)
+        let state: FakeState = Arc::new(Mutex::new((VecDeque::new(), 0, 0)));
+        let returned = state.clone();
         std::thread::spawn(move || {
             for (n, conn) in (1u32..).zip(listener.incoming()) {
                 let Ok(conn) = conn else { return };
@@ -846,11 +970,15 @@ mod tests {
                             let slow_one = line == b"SLOW?\n";
                             let answer = if slow_one { b"SLOW-ANSWER\n".to_vec() } else { b"FAKE,33210A,MY0,1\n".to_vec() };
                             let st = reader_state.clone();
+                            let cleared_at_ask = st.lock().unwrap().2;
                             std::thread::spawn(move || {
                                 if slow_one {
                                     std::thread::sleep(slow);
                                 }
-                                st.lock().unwrap().0.push_back(answer);
+                                let mut st = st.lock().unwrap();
+                                if st.2 == cleared_at_ask {
+                                    st.0.push_back(answer);
+                                }
                             });
                             line.clear();
                         }
@@ -858,7 +986,7 @@ mod tests {
                 });
             }
         });
-        port
+        (port, returned)
     }
 
     fn ask_socket(port: u16, command: &str, s: &Settings) -> Result<String, String> {
@@ -887,6 +1015,51 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400)); // landed, nobody connected: queued
         assert_eq!(ask_socket(port, "*IDN?", &s).unwrap(), "FAKE,33210A,MY0,1", "the late answer was taken as this one's");
         assert_eq!(ask_socket(port, "*IDN?", &s).unwrap(), "FAKE,33210A,MY0,1");
+    }
+
+    /// ROAD-3673: a unit whose model declares a LAN control port is sent DCL
+    /// there when a socket query gives up past its grace — its late answer is
+    /// cleared at the unit, so the next question neither reads nor has to
+    /// flush it. The DCL is in the trace.
+    #[test]
+    fn a_socket_query_that_gives_up_sends_dcl_on_the_control_port() {
+        use std::sync::atomic::Ordering;
+        let (port, control, dcls) = slow_socket_instrument_with_control("127.0.0.3", Duration::from_millis(300));
+        let resource = format!("TCPIP::127.0.0.3::{port}::SOCKET");
+        learn_control_port(&resource, Some(control));
+        let s = Settings::from_layers(crate::settings::CONFIG_INI, "[visa]\nlate_answer_grace_ms = 50\n").unwrap();
+        let t = crate::trace::start("road-3673", Box::new(|_| {}));
+        assert!(write_bytes_within(&resource, "SLOW?", Duration::from_millis(100), &s).is_err());
+        let steps = t.finish();
+        assert_eq!(dcls.load(Ordering::SeqCst), 1, "giving up sent one DCL");
+        let dcl = steps.iter().find(|s| s["step"] == "dcl").expect("the DCL is traced");
+        assert_eq!(dcl["ok"], true);
+        assert_eq!(dcl["said"], "DCL");
+        std::thread::sleep(Duration::from_millis(400)); // the slow answer would have landed by now
+        let t = crate::trace::start("road-3673-next", Box::new(|_| {}));
+        let raw = write_bytes_within(&resource, "*IDN?", Duration::from_millis(500), &s).unwrap();
+        let steps = t.finish();
+        assert_eq!(vxi11::decode_reply(&raw), "FAKE,33210A,MY0,1");
+        let flush = steps.iter().find(|s| s["step"] == "flush").unwrap();
+        assert_eq!(flush["stale_bytes"], 0, "the DCL cleared it at the unit: nothing left to flush");
+        learn_control_port(&resource, None);
+    }
+
+    /// A model without a declared control port keeps today's path: no DCL
+    /// is tried (no second connection), the grace and the next flush only.
+    #[test]
+    fn a_model_without_a_control_port_is_never_sent_dcl() {
+        use std::sync::atomic::Ordering;
+        let (port, _control, dcls) = slow_socket_instrument_with_control("127.0.0.4", Duration::from_millis(300));
+        let resource = format!("TCPIP::127.0.0.4::{port}::SOCKET");
+        learn_model(&resource, "33220A"); // knownDevices.json declares none for it
+        let s = Settings::from_layers(crate::settings::CONFIG_INI, "[visa]\nlate_answer_grace_ms = 50\n").unwrap();
+        assert!(write_bytes_within(&resource, "SLOW?", Duration::from_millis(100), &s).is_err());
+        std::thread::sleep(Duration::from_millis(400));
+        assert_eq!(write_bytes_within(&resource, "*IDN?", Duration::from_millis(500), &s).map(|r| vxi11::decode_reply(&r)).unwrap(), "FAKE,33210A,MY0,1");
+        assert_eq!(dcls.load(Ordering::SeqCst), 0);
+        learn_model("TCPIP::127.0.0.4::INSTR", "33220A"); // a VXI-11 resource is never remembered
+        assert_eq!(socket_control_port("127.0.0.4", port), None);
     }
 
     /// 🐞 RETRY WITH DEBUG: a traced socket query says the flush, the bytes

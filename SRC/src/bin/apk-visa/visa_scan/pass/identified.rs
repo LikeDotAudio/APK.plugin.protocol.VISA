@@ -15,6 +15,9 @@ pub(super) fn identify(dev: &str, parsed: &serde_json::Value) -> (Doc, String, S
 
     let model = merged.get("model").and_then(|m| m.as_str()).unwrap_or("Unknown").to_string();
     let (device_type, notes) = apkaudio_visa::known_devices::get_device_info(&model);
+    // A raw-socket unit whose model declares a LAN control port is cleared
+    // there when a query gives up (ROAD-3673).
+    apkaudio_visa::instrument::learn_model(dev, &model);
     merged.insert("device_type".to_string(), serde_json::Value::String(device_type.clone()));
     merged.insert("notes".to_string(), serde_json::Value::String(notes));
     (merged, model, device_type)

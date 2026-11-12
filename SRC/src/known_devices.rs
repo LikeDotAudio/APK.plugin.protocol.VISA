@@ -11,6 +11,14 @@ struct DeviceInfo {
     #[serde(rename = "type")]
     device_type: String,
     notes: String,
+    /// The model's LAN CONTROL CONNECTION port (ROAD-3673): the second socket
+    /// a Keysight LAN unit listens on beside its SCPI socket, where `DCL`
+    /// clears its output queue. DECLARED from the model's manual
+    /// (`SYSTem:COMMunicate:LAN:CONTrol?` names it), never discovered: a model
+    /// without that query answers -113 and beeps. Absent = no control
+    /// connection, and a socket query that gives up keeps grace + flush only.
+    #[serde(default)]
+    lan_control_port: Option<u16>,
 }
 
 /// The knowledge base compiled into the binary — the guaranteed fallback.
@@ -73,4 +81,10 @@ pub fn get_device_info(model: &str) -> (String, String) {
 /// The manufacturer `knownDevices.json` names for a model, when it holds it.
 pub fn get_manufacturer(model: &str) -> Option<String> {
     load_kb().get(model).map(|info| info.manufacturer.clone()).filter(|m| !m.is_empty())
+}
+
+/// The LAN control-connection port `knownDevices.json` declares for a model,
+/// when its manual gives one (`lan_control_port`, ROAD-3673).
+pub fn lan_control_port(model: &str) -> Option<u16> {
+    load_kb().get(model).and_then(|info| info.lan_control_port).filter(|p| *p != 0)
 }
