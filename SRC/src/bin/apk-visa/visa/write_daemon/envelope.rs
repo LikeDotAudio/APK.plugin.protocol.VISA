@@ -43,6 +43,33 @@ pub(super) fn command(payload: &str) -> String {
     split(payload).0
 }
 
+/// DEBUG (owner, 2026-11-11, "🐞 Retry with debug"): does this `/Write` ask for
+/// its exchange to be traced, step by step (`apkaudio_visa::trace`)? Only an
+/// envelope with an asker's id and `"trace": true` — the steps are said under
+/// that id, so a trace nobody can match is never published. A bare SCPI
+/// payload never is.
+pub(super) fn traced(payload: &str) -> Option<String> {
+    let trimmed = payload.trim_start();
+    if !trimmed.starts_with('{') {
+        return None;
+    }
+    let doc: serde_json::Value = serde_json::from_str(trimmed).ok()?;
+    if doc.get("trace").and_then(serde_json::Value::as_bool) != Some(true) {
+        return None;
+    }
+    split(payload).1
+}
+
+/// The topic one traced job's steps are said on: `<device>/Trace/<asker id>`,
+/// the id cut to what a topic level may hold (no `/`, `+`, `#`).
+pub(super) fn trace_topic(topic_prefix: &str, id: &str) -> String {
+    let level: String = id.chars().map(|c| if matches!(c, '/' | '+' | '#') || c.is_control() { '_' } else { c }).collect();
+    format!("{topic_prefix}/{TRACE_LEAF}/{level}")
+}
+
+/// The leaf a device's traced exchanges are said under (beside `Reply`).
+pub(super) const TRACE_LEAF: &str = "Trace";
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -59,6 +86,17 @@ mod tests {
                    ("*IDN?".to_string(), Some("cert-1".to_string())));
         assert_eq!(split(r#"{"command": "*IDN?", "correlation_id": 7}"#).1.as_deref(), Some("7"));
         assert_eq!(split(r#"{"command": "*IDN?"}"#), ("*IDN?".to_string(), None));
+    }
+
+    #[test]
+    fn only_an_envelope_with_an_id_and_trace_true_is_traced() {
+        assert_eq!(traced(r#"{"command": "*IDN?", "correlation_id": "retry-1", "trace": true}"#).as_deref(), Some("retry-1"));
+        assert_eq!(traced(r#"{"command": "*IDN?", "correlation_id": "retry-1"}"#), None, "never on by default");
+        assert_eq!(traced(r#"{"command": "*IDN?", "correlation_id": "retry-1", "trace": "yes"}"#), None);
+        assert_eq!(traced(r#"{"command": "*IDN?", "trace": true}"#), None, "no id, nobody to say it to");
+        assert_eq!(traced("*IDN?"), None);
+        assert_eq!(split(r#"{"command": "OPEN 000-999", "correlation_id": "r", "trace": true}"#).0, "OPEN 000-999");
+        assert_eq!(trace_topic("p/Dev7", "a/b+#c"), "p/Dev7/Trace/a_b__c");
     }
 
     #[test]

@@ -25,6 +25,8 @@ pub mod declarations;
 pub mod vxi11;
 pub mod activity;
 pub mod instrument;
+// The opt-in per-job exchange trace ("🐞 Retry with debug", 2026-11-11).
+pub mod trace;
 pub mod mdns_zeroconf;
 pub mod usb_enumerator;
 pub mod serial_hunter;

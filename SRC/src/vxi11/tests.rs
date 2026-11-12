@@ -493,3 +493,34 @@ fn an_answer_that_lands_after_its_read_gave_up_is_never_the_next_questions() {
     assert_eq!(ask("*IDN?").unwrap(), "FAKE,33210A,MY0,1");
     assert_eq!(log.lock().unwrap()[before..], [CREATE_LINK, DEVICE_WRITE, DEVICE_READ, DESTROY_LINK]);
 }
+
+/// 🐞 RETRY WITH DEBUG (2026-11-11): a traced exchange says every step, in
+/// order, with the bytes that went out and the code that came back — the
+/// owner's `write error 15` row, as the gateway would answer it.
+#[test]
+fn a_traced_exchange_says_each_wire_step_in_order() {
+    let (port, _log) = fake_gateway(Box::new(|xid, proc_, _| {
+        let r = match proc_ {
+            CREATE_LINK => ok_link(),
+            DEVICE_WRITE => XdrWriter::new().i32(error_code::IO_TIMEOUT).u32(0).bytes(),
+            _ => ok_error(),
+        };
+        vec![record(&reply(xid, &r))]
+    }));
+    let s = settings(&format!("vxi11_fallback_port = {port}\nportmapper_timeout_ms = 0\n"));
+    let t = crate::trace::start("retry-1", Box::new(|_| {}));
+    let err = exchange_to(&s, false, true).unwrap_err();
+    let steps = t.finish();
+    assert_eq!(err.to_string(), "write error 15");
+    let names: Vec<&str> = steps.iter().map(|s| s["step"].as_str().unwrap()).collect();
+    assert_eq!(names, vec!["host_turn", "portmapper", "connect", "create_link", "device_write", "device_clear", "destroy_link"]);
+    let write = &steps[4];
+    assert_eq!(write["code"], 15);
+    assert!(write["wire"].as_str().unwrap().ends_with("\\n"), "the terminator is visible: {write}");
+    assert!(write["meaning"].as_str().unwrap().contains("I/O timeout"));
+    assert_eq!(steps[1]["fallback"], true);
+    assert!(steps.windows(2).all(|w| w[0]["seq"].as_u64() < w[1]["seq"].as_u64()));
+    // Off again: nothing is kept for the next exchange.
+    let _ = exchange_to(&s, false, true);
+    assert!(!crate::trace::on());
+}

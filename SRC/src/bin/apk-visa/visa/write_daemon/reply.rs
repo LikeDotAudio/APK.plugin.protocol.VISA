@@ -20,7 +20,12 @@ pub(super) fn publish_reply(client: &rumqttc::Client, topic_prefix: &str, resour
 /// diagnosis (`instrument_errors`, `failures_in_row`, `cleared`).
 pub(super) fn publish_reply_with(client: &rumqttc::Client, topic_prefix: &str, resource: &str, command: &str,
                       outcome: Result<Answer<'_>, &str>, extra: &[(&str, serde_json::Value)]) {
-    let (topic, bytes) = reply_message(topic_prefix, resource, command, outcome, extra);
+    let traced = traced_steps(command, &outcome, extra);
+    let mut extra: Vec<(&str, serde_json::Value)> = extra.to_vec();
+    if let Some(steps) = traced {
+        extra.push(("trace", steps));
+    }
+    let (topic, bytes) = reply_message(topic_prefix, resource, command, outcome, &extra);
     // A refused publish is counted, not discarded (ROAD-3478).
     apk_plugin_runner::loopback::published(
         client.publish(topic, rumqttc::QoS::AtLeastOnce, false, bytes).is_ok());
@@ -38,7 +43,13 @@ pub(super) fn publish_reply_with(client: &rumqttc::Client, topic_prefix: &str, r
 /// and a full queue hands the blocking send to a thread of its own. The reply
 /// is never dropped — whoever sent the write is waiting for it.
 pub(super) fn publish_reply_from_reader(client: &rumqttc::Client, topic_prefix: &str, command: &str, why: &str) {
-    let (topic, bytes) = reply_message(topic_prefix, "", command, Err(why), &[]);
+    // A TRACED write bounced here never reached a worker: its trace is these
+    // two steps, said on the `/Reply` itself (nothing else is published).
+    let extra: Vec<(&str, serde_json::Value)> = match super::envelope::traced(command) {
+        Some(_) => vec![("trace", bounce_trace(topic_prefix, command, why))],
+        None => Vec::new(),
+    };
+    let (topic, bytes) = reply_message(topic_prefix, "", command, Err(why), &extra);
     match client.try_publish(topic.clone(), rumqttc::QoS::AtLeastOnce, false, bytes.clone()) {
         Ok(()) => { apk_plugin_runner::loopback::published(true); }
         Err(_full_or_gone) => {
@@ -49,6 +60,45 @@ pub(super) fn publish_reply_from_reader(client: &rumqttc::Client, topic_prefix: 
             });
         }
     }
+}
+
+/// The whole trace of a job traced on this thread (`apkaudio_visa::trace`),
+/// its verdict the last step — when `payload` IS that job. An answer said
+/// for another job meanwhile (a held unit's queue) carries nothing.
+fn traced_steps(payload: &str, outcome: &Result<Answer<'_>, &str>, extra: &[(&str, serde_json::Value)]) -> Option<serde_json::Value> {
+    let label = apkaudio_visa::trace::label()?;
+    if super::envelope::split(payload).1.as_deref() != Some(label.as_str()) {
+        return None;
+    }
+    apkaudio_visa::trace::step("verdict", || verdict(outcome, extra));
+    Some(serde_json::Value::Array(apkaudio_visa::trace::steps()))
+}
+
+/// The last step of a trace: how the job ended, with every field its `/Reply` carries beside.
+fn verdict(outcome: &Result<Answer<'_>, &str>, extra: &[(&str, serde_json::Value)]) -> serde_json::Value {
+    let mut doc = match outcome {
+        Ok(Answer::Text(raw)) => serde_json::json!({"ok": true, "raw": raw}),
+        Ok(Answer::Block(bytes)) => serde_json::json!({"ok": true, "block_bytes": bytes.len()}),
+        Ok(Answer::Done) => serde_json::json!({"ok": true, "done": true}),
+        Err(why) => serde_json::json!({"ok": false, "error": why}),
+    };
+    for (k, v) in extra {
+        if *k != "trace" {
+            doc[*k] = v.clone();
+        }
+    }
+    doc
+}
+
+/// The trace of a traced write the router answered itself (no connected
+/// resource, the hour): where it stopped, and the verdict.
+fn bounce_trace(topic_prefix: &str, payload: &str, why: &str) -> serde_json::Value {
+    let command = super::envelope::command(payload);
+    serde_json::json!([
+        {"seq": 1, "t_ms": 0.0, "step": "routed", "device": topic_prefix, "command": command,
+         "sent": false, "why": "answered by the router — never queued, never on a link"},
+        {"seq": 2, "t_ms": 0.0, "step": "verdict", "ok": false, "error": why},
+    ])
 }
 
 /// The `/Reply` topic and envelope for one exchange's outcome.
@@ -136,6 +186,31 @@ mod tests {
         let env: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(env["command"].as_str(), Some("*IDN?"));
         assert!(env.get("correlation_id").is_none());
+    }
+
+    #[test]
+    fn a_traced_job_s_reply_carries_its_trace_and_another_job_s_does_not() {
+        let mine = r#"{"command": "*IDN?", "correlation_id": "retry-1", "trace": true}"#;
+        let theirs = r#"{"command": "*IDN?", "correlation_id": "page-3"}"#;
+        assert!(traced_steps(mine, &Err("x"), &[]).is_none(), "no trace on: nothing");
+        let t = apkaudio_visa::trace::start("retry-1", Box::new(|_| {}));
+        apkaudio_visa::trace::step("exchange", || serde_json::json!({"command": "*IDN?"}));
+        assert!(traced_steps(theirs, &Err("held"), &[]).is_none(), "a held unit's other job");
+        let steps = traced_steps(mine, &Err("write error 15"), &[("cleared", true.into())]).unwrap();
+        drop(t);
+        let steps = steps.as_array().unwrap();
+        assert_eq!(steps.len(), 2);
+        assert_eq!(steps[1]["step"], "verdict");
+        assert_eq!((steps[1]["ok"].as_bool(), steps[1]["error"].as_str()), (Some(false), Some("write error 15")));
+        assert_eq!(steps[1]["cleared"], true);
+    }
+
+    #[test]
+    fn a_bounced_traced_write_says_where_it_stopped() {
+        let t = bounce_trace("p/Dev7", r#"{"command": "OPEN 000-999", "correlation_id": "r", "trace": true}"#, "bounced: no resource");
+        assert_eq!(t[0]["step"], "routed");
+        assert_eq!(t[0]["command"], "OPEN 000-999");
+        assert_eq!(t[1]["error"], "bounced: no resource");
     }
 
     #[test]

@@ -35,7 +35,10 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
+use serde_json::json;
+
 use crate::settings::Settings;
+use crate::trace;
 
 // ── wire constants: ONC-RPC (RFC 5531) ─────────────────────────────────────
 const RPC_VERSION: u32 = 2;
@@ -515,8 +518,11 @@ impl Channel {
     /// it does not say, the connect itself bounded by `connect_timeout` and
     /// the deadline.
     pub fn open(host: &str, deadline: Instant, s: &Settings) -> Result<Channel, Vxi11Error> {
-        let port = portmapper_getport(host, s.portmapper_port, s.portmapper_timeout.min(remaining(deadline)))
-            .unwrap_or(s.vxi11_fallback_port);
+        let asked = Instant::now();
+        let said = portmapper_getport(host, s.portmapper_port, s.portmapper_timeout.min(remaining(deadline)));
+        let port = said.unwrap_or(s.vxi11_fallback_port);
+        trace::step("portmapper", || json!({"host": host, "udp_port": s.portmapper_port, "answered": said.is_some(),
+            "device_core_port": port, "fallback": said.is_none(), "ms": trace::ms_since(asked)}));
         Channel::connect(host, port, deadline, s)
     }
 
@@ -528,7 +534,12 @@ impl Channel {
         if wait.is_zero() {
             return Err(Vxi11Error::TimedOut);
         }
-        let stream = TcpStream::connect_timeout(&addr, wait).map_err(from_io)?;
+        let asked = Instant::now();
+        let stream = TcpStream::connect_timeout(&addr, wait).map_err(from_io);
+        trace::step("connect", || json!({"addr": addr.to_string(), "transport": "vxi11", "wait_ms": wait.as_millis() as u64,
+            "ms": trace::ms_since(asked), "ok": stream.is_ok(),
+            "error": stream.as_ref().err().map(|e| e.to_string())}));
+        let stream = stream?;
         let _ = stream.set_nodelay(true);
         Ok(Channel {
             stream,
@@ -626,16 +637,24 @@ impl Channel {
             .u32(millis(lock_timeout))
             .opaque(device.as_bytes())
             .bytes();
-        let reply = self.call(CREATE_LINK, &args, wait, false, true)?;
-        let mut r = XdrReader::new(&reply);
-        let code = r.i32()?;
-        let id = r.i32()?;
-        let _abort_port = r.u32()?;
-        let max_recv_size = r.u32()?;
-        if code != 0 {
-            return Err(Vxi11Error::Device { op: "create_link", code });
-        }
-        Ok(Link { id, max_recv_size })
+        let asked = Instant::now();
+        let outcome = (|| {
+            let reply = self.call(CREATE_LINK, &args, wait, false, true)?;
+            let mut r = XdrReader::new(&reply);
+            let code = r.i32()?;
+            let id = r.i32()?;
+            let _abort_port = r.u32()?;
+            let max_recv_size = r.u32()?;
+            if code != 0 {
+                return Err(Vxi11Error::Device { op: "create_link", code });
+            }
+            Ok(Link { id, max_recv_size })
+        })();
+        trace::step("create_link", || json!({"device": device, "lock_timeout_ms": millis(lock_timeout),
+            "ms": trace::ms_since(asked), "ok": outcome.is_ok(),
+            "link_id": outcome.as_ref().ok().map(|l| l.id), "max_recv_size": outcome.as_ref().ok().map(|l| l.max_recv_size),
+            "error": outcome.as_ref().err().map(|e| e.to_string()), "meaning": outcome.as_ref().err().and_then(meaning)}));
+        outcome
     }
 
     /// device_write the whole of `data`, in chunks the device accepts, END on
@@ -655,8 +674,15 @@ impl Channel {
                 .u32(flags)
                 .opaque(piece)
                 .bytes();
-            let reply = self.call(DEVICE_WRITE, &args, wait, false, true)?;
-            let code = XdrReader::new(&reply).i32()?;
+            let asked = Instant::now();
+            let code = self.call(DEVICE_WRITE, &args, wait, false, true).and_then(|reply| XdrReader::new(&reply).i32());
+            trace::step("device_write", || json!({"link_id": link.id, "bytes": piece.len(), "wire": trace::show(piece),
+                "end": flags == FLAG_END, "terminator": if piece.ends_with(b"\n") { "\\n" } else { "" },
+                "io_timeout_ms": millis(io_timeout), "ms": trace::ms_since(asked),
+                "code": code.as_ref().ok(), "error": code.as_ref().err().map(|e| e.to_string())
+                    .or_else(|| code.as_ref().ok().filter(|c| **c != 0).map(|c| format!("write error {c}"))),
+                "meaning": match &code { Ok(0) => None, Ok(c) => code_meaning(*c), Err(e) => meaning(e) }}));
+            let code = code?;
             if code != 0 {
                 return Err(Vxi11Error::Device { op: "write", code });
             }
@@ -676,7 +702,25 @@ impl Channel {
                 .u32(0) // flags
                 .u32(TERM_CHAR_LF)
                 .bytes();
-            let reply = self.call(DEVICE_READ, &args, wait, false, true)?;
+            let asked = Instant::now();
+            let got = self.call(DEVICE_READ, &args, wait, false, true);
+            let parsed = got.as_ref().map_err(|e| e.to_string()).and_then(|reply| {
+                let mut r = XdrReader::new(reply);
+                let code = r.i32().map_err(|e| e.to_string())?;
+                let reason = r.u32().unwrap_or(0);
+                let data = r.opaque().map(<[u8]>::to_vec).unwrap_or_default();
+                Ok((code, reason, data))
+            });
+            trace::step("device_read", || match &parsed {
+                Ok((code, reason, data)) => json!({"link_id": link.id, "request_bytes": request, "io_timeout_ms": millis(io_timeout),
+                    "ms": trace::ms_since(asked), "code": code, "reason": reason_words(*reason), "bytes": data.len(),
+                    "raw": trace::show(data), "error": (*code != 0).then(|| format!("read error {code}")),
+                    "meaning": (*code != 0).then(|| code_meaning(*code)).flatten()}),
+                Err(why) => json!({"link_id": link.id, "request_bytes": request, "io_timeout_ms": millis(io_timeout),
+                    "ms": trace::ms_since(asked), "error": why,
+                    "meaning": got.as_ref().err().and_then(meaning)}),
+            });
+            let reply = got?;
             let mut r = XdrReader::new(&reply);
             let code = r.i32()?;
             if code != 0 {
@@ -709,11 +753,14 @@ impl Channel {
             .u32(millis(io_timeout)) // lock_timeout
             .u32(millis(io_timeout))
             .bytes();
-        let reply = self.call(DEVICE_CLEAR, &args, wait, true, false)?;
-        match XdrReader::new(&reply).i32()? {
+        let asked = Instant::now();
+        let outcome = self.call(DEVICE_CLEAR, &args, wait, true, false).and_then(|reply| match XdrReader::new(&reply).i32()? {
             0 => Ok(()),
             code => Err(Vxi11Error::Device { op: "clear", code }),
-        }
+        });
+        trace::step("device_clear", || json!({"link_id": link.id, "ms": trace::ms_since(asked), "ok": outcome.is_ok(),
+            "error": outcome.as_ref().err().map(|e| e.to_string())}));
+        outcome
     }
 
     /// destroy_link. Always attempted — past the deadline and past a stop —
@@ -721,11 +768,14 @@ impl Channel {
     /// held open on the gateway for its whole keepalive.
     pub fn destroy_link(&mut self, link: Link, wait: Duration) -> Result<(), Vxi11Error> {
         let args = XdrWriter::new().i32(link.id).bytes();
-        let reply = self.call(DESTROY_LINK, &args, wait, true, false)?;
-        match XdrReader::new(&reply).i32()? {
+        let asked = Instant::now();
+        let outcome = self.call(DESTROY_LINK, &args, wait, true, false).and_then(|reply| match XdrReader::new(&reply).i32()? {
             0 => Ok(()),
             code => Err(Vxi11Error::Device { op: "destroy_link", code }),
-        }
+        });
+        trace::step("destroy_link", || json!({"link_id": link.id, "ms": trace::ms_since(asked), "ok": outcome.is_ok(),
+            "error": outcome.as_ref().err().map(|e| e.to_string())}));
+        outcome
     }
 }
 
@@ -759,7 +809,12 @@ pub fn exchange(x: &Exchange<'_>, s: &Settings) -> Result<String, Vxi11Error> {
 /// because [`decode_reply`] drops every byte that is not UTF-8.
 pub fn exchange_bytes(x: &Exchange<'_>, s: &Settings) -> Result<Vec<u8>, Vxi11Error> {
     let Some(_counted) = InFlight::enter() else { return Err(Vxi11Error::Stopped) };
-    let mut turn = HostTurn::take_strapped(x.host, x.deadline, Strap::of(s))?;   // one exchange per gateway, strapped: see `HostTurn`
+    let asked = Instant::now();
+    let turn = HostTurn::take_strapped(x.host, x.deadline, Strap::of(s));   // one exchange per gateway, strapped: see `HostTurn`
+    trace::step("host_turn", || json!({"host": x.host, "waited_ms": trace::ms_since(asked), "ok": turn.is_ok(),
+        "gap_ms": s.host_min_gap.as_millis() as u64, "error": turn.as_ref().err().map(|e| e.to_string()),
+        "meaning": turn.as_ref().err().map(|_| "another exchange held this gateway (or its quiet time after a failure) past the deadline")}));
+    let mut turn = turn?;
     let result = exchange_on_turn(x, s);
     if matches!(result, Err(ref e) if !matches!(e, Vxi11Error::Stopped | Vxi11Error::Device { .. })) {
         turn.failed();
@@ -778,6 +833,7 @@ fn exchange_on_turn(x: &Exchange<'_>, s: &Settings) -> Result<Vec<u8>, Vxi11Erro
     // followed) left that answer in the instrument's output queue, and this
     // read would take it as its own (ROAD-3610).
     if x.clear_on_failure && owes(&owing) {
+        trace::step("clear_owed", || json!({"why": "a query before this one gave up before its answer: the instrument is cleared first, so this read takes this answer"}));
         match channel.device_clear(link, x.io_timeout.min(s.destroy_timeout), s.destroy_timeout) {
             Ok(()) => forgive(&owing),
             Err(why) => eprintln!("      ⚠️ [VISA] {}/{}: clear before writing failed ({why}) — a late answer may still be queued", x.host, x.device),
@@ -805,10 +861,54 @@ fn exchange_on_turn(x: &Exchange<'_>, s: &Settings) -> Result<Vec<u8>, Vxi11Erro
         // on it has cleared again.
         if x.want_reply {
             owe(&owing);
+            trace::step("owed", || json!({"why": "the query failed: the next exchange on this address clears first (its late answer may still land)"}));
         }
     }
     let _ = channel.destroy_link(link, s.destroy_timeout);
     outcome
+}
+
+// ── what a trace says about a code ────────────────────────────────────────
+
+/// The words for a device_read's `reason` bits (VXI-11 B.6.25).
+fn reason_words(reason: u32) -> Vec<&'static str> {
+    let mut out = Vec::new();
+    if reason & REASON_END != 0 { out.push("END"); }
+    if reason & REASON_CHR != 0 { out.push("termchar"); }
+    if reason & !(REASON_END | REASON_CHR) != 0 { out.push("request count reached"); }
+    out
+}
+
+/// What a VXI-11 device error code means (VXI-11 rev 1.0, B.5.2) — said in the
+/// trace beside the number, so `write error 15` reads as "I/O timeout".
+pub fn code_meaning(code: i32) -> Option<&'static str> {
+    Some(match code {
+        1 => "syntax error",
+        3 => "device not accessible",
+        4 => "invalid link identifier",
+        5 => "parameter error",
+        6 => "channel not established",
+        8 => "operation not supported",
+        9 => "out of resources",
+        11 => "device locked by another link",
+        12 => "no lock held by this link",
+        15 => "I/O timeout — the gateway gave up waiting on the instrument (nothing on the GPIB bus took it, or nothing answered)",
+        17 => "I/O error — the gateway could not talk to the instrument (address not listening, bus fault)",
+        21 => "invalid address",
+        23 => "abort",
+        29 => "channel already established",
+        _ => return None,
+    })
+}
+
+fn meaning(e: &Vxi11Error) -> Option<&'static str> {
+    match e {
+        Vxi11Error::Device { code, .. } => code_meaning(*code),
+        Vxi11Error::TimedOut => Some("our own deadline passed before the gateway answered"),
+        Vxi11Error::Closed => Some("the gateway closed the connection mid-call"),
+        Vxi11Error::Io(_) => Some("the socket failed (refused, reset or unreachable)"),
+        _ => None,
+    }
 }
 
 // ── answers owed: a failed query's answer may still land ──────────────────

@@ -256,6 +256,50 @@ pub fn write_bytes(resource: &str, command: &str, s: &Settings) -> Result<Vec<u8
 /// [`write_bytes`] with the reply timeout given rather than looked up — the
 /// error-queue drain asks with a short one of its own.
 pub fn write_bytes_within(resource: &str, command: &str, io_timeout: Duration, s: &Settings) -> Result<Vec<u8>, String> {
+    if !crate::trace::on() {
+        return write_bytes_untraced(resource, command, io_timeout, s);
+    }
+    let parsed = parse_resource(resource);
+    let started = Instant::now();
+    crate::trace::step("exchange", || {
+        let mut doc = json!({"resource": resource, "command": command, "wire": crate::trace::show(format!("{command}\n").as_bytes()),
+            "terminator": "\\n", "want_reply": s.wants_reply(command), "io_timeout_ms": io_timeout.as_millis() as u64,
+            "deadline_ms": (io_timeout + s.write_deadline_slack).as_millis() as u64, "link": link_key(resource)});
+        match &parsed {
+            Resource::Vxi11 { host, device, .. } => {
+                doc["transport"] = "vxi11".into();
+                doc["gateway"] = host.as_str().into();
+                doc["device"] = device.as_str().into();
+                if let Some(addr) = gpib_address(device) { doc["gpib_address"] = addr; }
+            }
+            Resource::Socket { host, port } => { doc["transport"] = "socket".into(); doc["host"] = host.as_str().into(); doc["port"] = (*port).into(); }
+            Resource::Serial { path } => { doc["transport"] = "serial".into(); doc["path"] = path.as_str().into(); }
+            Resource::Usb { .. } => { doc["transport"] = "usbtmc".into(); }
+            Resource::Unsupported { reason } => { doc["transport"] = "unsupported".into(); doc["why"] = reason.as_str().into(); }
+        }
+        doc
+    });
+    let out = write_bytes_untraced(resource, command, io_timeout, s);
+    crate::trace::step("exchange_end", || match &out {
+        Ok(raw) => json!({"command": command, "ok": true, "ms": crate::trace::ms_since(started), "bytes": raw.len(), "raw": crate::trace::show(raw)}),
+        Err(why) => json!({"command": command, "ok": false, "ms": crate::trace::ms_since(started), "error": why}),
+    });
+    out
+}
+
+/// `gpib7,5` → {board 7, primary 5}; `gpib7,30,2` adds the secondary — the
+/// address a GPIB unit answers behind its gateway, for the trace.
+fn gpib_address(device: &str) -> Option<Value> {
+    let rest = device.to_ascii_lowercase();
+    let rest = rest.strip_prefix("gpib")?;
+    let mut n = rest.split(',').map(|p| p.trim().parse::<u32>().ok());
+    let board = n.next()??;
+    let primary = n.next()??;
+    let secondary = n.next().flatten();
+    Some(json!({"board": board, "primary": primary, "secondary": secondary}))
+}
+
+fn write_bytes_untraced(resource: &str, command: &str, io_timeout: Duration, s: &Settings) -> Result<Vec<u8>, String> {
     let want_reply = s.wants_reply(command);
     let deadline = Instant::now() + io_timeout + s.write_deadline_slack;
     match parse_resource(resource) {
@@ -281,6 +325,8 @@ pub fn write_bytes_within(resource: &str, command: &str, io_timeout: Duration, s
                 // once more, on a fresh clock. A second failure is the answer.
                 Err(why) if why.suggests_stuck_lock() => {
                     eprintln!("      🔓 [VISA] {host}: {why} — expiring the gateway's locks and asking once more");
+                    crate::trace::step("expire_locks", || json!({"gateway": host, "after": why.to_string(),
+                        "page": s.gateway_expire_page, "why": "a lock left by the last failure looks like this; the gateway's expiry page frees it and the command is asked once more"}));
                     expire_gateway_locks(&host, s);
                     let deadline = Instant::now() + io_timeout + s.write_deadline_slack;
                     vxi11::exchange_bytes(&vxi11::Exchange { deadline, ..x }, s)
@@ -410,13 +456,19 @@ fn socket_exchange_bytes(
     if wait.is_zero() {
         return Err(Vxi11Error::TimedOut.to_string());
     }
-    let mut stream = TcpStream::connect_timeout(&addr, wait).map_err(|e| e.to_string())?;
+    let asked = Instant::now();
+    let stream = TcpStream::connect_timeout(&addr, wait).map_err(|e| e.to_string());
+    crate::trace::step("connect", || json!({"addr": addr.to_string(), "transport": "socket", "wait_ms": wait.as_millis() as u64,
+        "ms": crate::trace::ms_since(asked), "ok": stream.is_ok(), "error": stream.as_ref().err()}));
+    let mut stream = stream?;
     let _ = stream.set_nodelay(true);
     // FLUSH PENDING INPUT BEFORE WRITING. An answer that came after an earlier
     // exchange gave up is still in the instrument's output queue, and a raw
     // socket has no device clear: read away whatever is already waiting, so
     // this question's read starts at this question's answer (ROAD-3610).
     let stale = flush_pending(&mut stream, s.socket_flush.min(vxi11::remaining(deadline)));
+    crate::trace::step("flush", || json!({"quiet_ms": s.socket_flush.as_millis() as u64, "stale_bytes": stale.len(),
+        "stale": crate::trace::show(&stale), "why": "a late answer from an earlier exchange is read away before this question"}));
     if !stale.is_empty() {
         eprintln!(
             "      ⇄ [VISA] {host}:{port}: flushed a late answer before {command:?}: {:?}",
@@ -424,7 +476,11 @@ fn socket_exchange_bytes(
         );
     }
     let _ = stream.set_write_timeout(Some(vxi11::remaining(deadline).max(Duration::from_millis(1))));
-    stream.write_all(format!("{command}\n").as_bytes()).map_err(|e| e.to_string())?;
+    let wire = format!("{command}\n");
+    let wrote = stream.write_all(wire.as_bytes()).map_err(|e| e.to_string());
+    crate::trace::step("socket_write", || json!({"bytes": wire.len(), "wire": crate::trace::show(wire.as_bytes()),
+        "terminator": "\\n", "ok": wrote.is_ok(), "error": wrote.as_ref().err()}));
+    wrote?;
     if !want_reply {
         return Ok(Vec::new());
     }
@@ -443,18 +499,28 @@ fn socket_exchange_bytes(
             // slow answer in the queue for the next connection to read as its
             // own; a little longer reading takes it here, where it belongs.
             in_grace = true;
+            crate::trace::step("grace", || json!({"after_ms": crate::trace::ms_since(asked), "grace_ms": s.late_answer_grace.as_millis() as u64,
+                "bytes_so_far": reply.len(), "why": "past its timeout: read a little longer for the terminator rather than leave the answer for the next question"}));
             until = (Instant::now() + s.late_answer_grace).min(deadline);
             left = vxi11::remaining(until);
         }
         if left.is_zero() {
+            crate::trace::step("socket_read", || json!({"ok": false, "error": "timed out", "after_ms": crate::trace::ms_since(asked),
+                "bytes_so_far": reply.len(), "partial": crate::trace::show(&reply)}));
             return Err(Vxi11Error::TimedOut.to_string());
         }
         let _ = stream.set_read_timeout(Some(left.min(s.stop_poll)));
         match stream.read(&mut chunk) {
-            Ok(0) => break,
+            Ok(0) => {
+                crate::trace::step("socket_read", || json!({"closed": true, "after_ms": crate::trace::ms_since(asked), "bytes_so_far": reply.len()}));
+                break;
+            }
             Ok(n) => {
                 reply.extend_from_slice(&chunk[..n]);
-                if reply_complete(&reply) {
+                let whole = reply_complete(&reply);
+                crate::trace::step("socket_read", || json!({"ok": true, "bytes": n, "raw": crate::trace::show(&chunk[..n]),
+                    "after_ms": crate::trace::ms_since(asked), "complete": whole}));
+                if whole {
                     break;
                 }
                 // Still arriving: the timeout is inactivity, not size.
@@ -503,10 +569,20 @@ fn serial_exchange(path: &str, command: &str, want_reply: bool, io_timeout: Dura
         format!("{path}: no declared or negotiated line settings — Refresh it (or declare APK_SERIAL_SETTINGS) first")
     })?;
     let mut until = (Instant::now() + io_timeout).min(deadline);
-    let mut port = serial_hunter::open_port(path, settings, vxi11::remaining(until).max(Duration::from_millis(1)))?;
+    let asked = Instant::now();
+    let port = serial_hunter::open_port(path, settings, vxi11::remaining(until).max(Duration::from_millis(1)));
+    crate::trace::step("serial_open", || json!({"path": path, "line": serde_json::to_value(settings).unwrap_or(Value::Null),
+        "ms": crate::trace::ms_since(asked), "ok": port.is_ok(), "error": port.as_ref().err()}));
+    let mut port = port?;
     let _ = port.clear(serialport::ClearBuffer::All);
-    port.write_all(format!("{command}\n").as_bytes()).map_err(|e| format!("{path}: {e}"))?;
+    crate::trace::step("serial_flush", || json!({"why": "input and output buffers cleared before writing"}));
+    let wire = format!("{command}\n");
+    let wrote = port.write_all(wire.as_bytes()).map_err(|e| format!("{path}: {e}"));
+    crate::trace::step("serial_write", || json!({"bytes": wire.len(), "wire": crate::trace::show(wire.as_bytes()),
+        "terminator": "\\n", "ok": wrote.is_ok(), "error": wrote.as_ref().err()}));
+    wrote?;
     let _ = port.flush();
+    let asked = Instant::now();
     if !want_reply {
         return Ok(Vec::new());
     }
@@ -515,6 +591,8 @@ fn serial_exchange(path: &str, command: &str, want_reply: bool, io_timeout: Dura
     while !reply_complete(&reply) {
         let left = vxi11::remaining(until);
         if left.is_zero() {
+            crate::trace::step("serial_read", || json!({"ok": false, "error": "timed out", "after_ms": crate::trace::ms_since(asked),
+                "bytes_so_far": reply.len(), "partial": crate::trace::show(&reply)}));
             return Err(Vxi11Error::TimedOut.to_string());
         }
         let _ = port.set_timeout(left);
@@ -522,10 +600,14 @@ fn serial_exchange(path: &str, command: &str, want_reply: bool, io_timeout: Dura
             Ok(0) => break,
             Ok(n) => {
                 reply.extend_from_slice(&chunk[..n]);
+                crate::trace::step("serial_read", || json!({"ok": true, "bytes": n, "raw": crate::trace::show(&chunk[..n]),
+                    "after_ms": crate::trace::ms_since(asked), "complete": reply_complete(&reply)}));
                 // Still arriving: the timeout is inactivity, not size.
                 until = Instant::now() + io_timeout;
             }
             Err(e) if matches!(e.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) => {
+                crate::trace::step("serial_read", || json!({"ok": false, "error": "timed out", "after_ms": crate::trace::ms_since(asked),
+                    "bytes_so_far": reply.len(), "partial": crate::trace::show(&reply)}));
                 return Err(Vxi11Error::TimedOut.to_string());
             }
             Err(e) => return Err(format!("{path}: {e}")),
@@ -554,13 +636,20 @@ pub fn expire_gateway_locks(host: &str, s: &Settings) {
 /// reason sitting one question away.
 pub fn read_error_queue(resource: &str, s: &Settings) -> Result<Vec<String>, String> {
     let mut errors = Vec::new();
-    for _ in 0..s.error_drain_max {
+    for n in 0..s.error_drain_max {
+        crate::trace::step("error_query", || json!({"query": s.error_query, "n": n + 1, "of_at_most": s.error_drain_max,
+            "timeout_ms": s.error_query_timeout.as_millis() as u64}));
         let reply = match write_bytes_within(resource, &s.error_query, s.error_query_timeout, s) {
             Ok(raw) => vxi11::decode_reply(&raw).trim().to_string(),
-            Err(why) if errors.is_empty() => return Err(why),
+            Err(why) if errors.is_empty() => {
+                crate::trace::step("error_answer", || json!({"query": s.error_query, "ok": false, "error": why}));
+                return Err(why);
+            }
             // Part of the queue is already in hand; say that much.
             Err(_) => break,
         };
+        crate::trace::step("error_answer", || json!({"query": s.error_query, "ok": true, "answer": reply,
+            "code": crate::pyvisa_wrapper::error_code(&reply)}));
         match crate::pyvisa_wrapper::error_code(&reply) {
             Some(0) => break,
             Some(_) => errors.push(reply),
@@ -798,5 +887,36 @@ mod tests {
         std::thread::sleep(Duration::from_millis(400)); // landed, nobody connected: queued
         assert_eq!(ask_socket(port, "*IDN?", &s).unwrap(), "FAKE,33210A,MY0,1", "the late answer was taken as this one's");
         assert_eq!(ask_socket(port, "*IDN?", &s).unwrap(), "FAKE,33210A,MY0,1");
+    }
+
+    /// 🐞 RETRY WITH DEBUG: a traced socket query says the flush, the bytes
+    /// written (terminator and all), each read and the late answer's grace,
+    /// and write_bytes_within names the link it went over.
+    #[test]
+    fn a_traced_socket_query_says_flush_write_reads_and_its_link() {
+        let port = slow_socket_instrument(Duration::from_millis(0));
+        let s = Settings::from_ini(crate::settings::CONFIG_INI).unwrap();
+        let t = crate::trace::start("retry-2", Box::new(|_| {}));
+        let raw = write_bytes_within(&format!("TCPIP::127.0.0.2::{port}::SOCKET"), "*IDN?", Duration::from_millis(500), &s).unwrap();
+        let steps = t.finish();
+        assert_eq!(vxi11::decode_reply(&raw), "FAKE,33210A,MY0,1");
+        let names: Vec<&str> = steps.iter().map(|s| s["step"].as_str().unwrap()).collect();
+        assert_eq!(names.first(), Some(&"exchange"));
+        assert_eq!(names.last(), Some(&"exchange_end"));
+        for want in ["connect", "flush", "socket_write", "socket_read"] {
+            assert!(names.contains(&want), "{want} missing from {names:?}");
+        }
+        assert_eq!(steps[0]["transport"], "socket");
+        assert_eq!(steps[0]["link"], format!("socket:127.0.0.2:{port}"));
+        let wrote = steps.iter().find(|s| s["step"] == "socket_write").unwrap();
+        assert_eq!(wrote["wire"], "*IDN?\\n");
+        assert_eq!(steps.last().unwrap()["ok"], true);
+    }
+
+    #[test]
+    fn a_gpib_device_name_is_its_address() {
+        assert_eq!(gpib_address("gpib7,30,2").unwrap(), json!({"board": 7, "primary": 30, "secondary": 2}));
+        assert_eq!(gpib_address("gpib0,5").unwrap()["secondary"], Value::Null);
+        assert!(gpib_address("inst0").is_none());
     }
 }

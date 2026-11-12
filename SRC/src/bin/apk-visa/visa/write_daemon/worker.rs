@@ -99,7 +99,31 @@ fn run(write_queue: WriteQueue, mqtt_client_worker: rumqttc::Client,
        rescan_tx_worker: tokio::sync::mpsc::Sender<()>, busy: Busy, failures: Failures, held: Held) {
     loop {
         let (job, link) = take(&write_queue, &busy);
+        // DEBUG, THIS JOB ONLY: a `/Write` that asked for a trace has every
+        // low-level step said live on `<device>/Trace/<id>` and the whole list
+        // on its `/Reply` (`apkaudio_visa::trace`). Nothing for any other job.
+        let _trace = super::envelope::traced(&job.2).map(|id| {
+            let (client, topic) = (mqtt_client_worker.clone(), super::envelope::trace_topic(&job.0, &id));
+            let label = id.clone();
+            let t = apkaudio_visa::trace::start(&label, Box::new(move |step: &serde_json::Value| {
+                let mut doc = step.clone();
+                doc["correlation_id"] = id.as_str().into();
+                apk_plugin_runner::loopback::published(
+                    client.publish(topic.clone(), rumqttc::QoS::AtLeastOnce, false, doc.to_string().into_bytes()).is_ok());
+            }));
+            let s = settings();
+            apkaudio_visa::trace::step("job", || serde_json::json!({
+                "device": job.0, "resource": job.1, "command": super::envelope::command(&job.2), "link": link,
+                "write_timeout_ms": s.write_timeout_for(&super::envelope::command(&job.2)).as_millis() as u64,
+                "wants_reply": s.wants_reply(&super::envelope::command(&job.2)),
+                "error_query": s.error_query, "failures_before_clear": s.failures_before_clear,
+                "clear_command": s.clear_command,
+                "why": "taken off the queue: this link was free and this unit's turn had come",
+            }));
+            t
+        });
         if let Some(why) = held_why(&held, &job.1, std::time::Instant::now()) {
+            apkaudio_visa::trace::step("held", || serde_json::json!({"why": why, "sent": false}));
             // HELD: answered at once, the link never touched — it is shared.
             publish_reply_with(&mqtt_client_worker, &job.0, &job.1, &job.2, Err(&why), &[("held", true.into())]);
         } else {
@@ -236,7 +260,11 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
                         *n
                     };
                     // CHECKED: the instrument is asked why (its error queue).
+                    apkaudio_visa::trace::step("diagnose", || serde_json::json!({"failures_in_row": in_row,
+                        "why": "the command failed: the instrument is asked why (its error queue)"}));
                     let d = diagnose_failure(&resource_name, &command, in_row, settings());
+                    apkaudio_visa::trace::step("diagnosis", || serde_json::json!({"reason": d.reason, "cleared": d.cleared,
+                        "instrument_errors": d.queue.as_ref().ok(), "error_queue_unread": d.queue.as_ref().err()}));
                     if d.cleared {
                         // A clean slate: the next failure counts from one,
                         // and clears again only after as many more.

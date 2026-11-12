@@ -55,6 +55,8 @@ pub(super) fn diagnose_failure(resource: &str, command: &str, in_row: u32, s: &a
     };
     let mut cleared = false;
     if s.failures_before_clear > 0 && in_row >= s.failures_before_clear {
+        apkaudio_visa::trace::step("clear_command", || serde_json::json!({"command": s.clear_command, "failures_in_row": in_row,
+            "why": format!("{in_row} failures in a row reached failures_before_clear ({})", s.failures_before_clear)}));
         match apkaudio_visa::instrument::write_bytes_within(resource, &s.clear_command, s.error_query_timeout, s) {
             Ok(_) => {
                 cleared = true;
