@@ -60,6 +60,9 @@ pub struct Settings {
     pub host_backoff: Duration,
     /// Ceiling of that doubling hold.
     pub host_backoff_max: Duration,
+    /// How long the serial hunter waits for this process's own exchange on a
+    /// port to end before probing it (ROAD-3712).
+    pub serial_port_hold_wait: Duration,
     /// A real answer vouches for its unit this long: assumed at the ready.
     pub activity_ready: Duration,
     /// Nothing real for this long: the unit is in standby.
@@ -203,6 +206,7 @@ impl Settings {
             host_min_gap: r.ms("host_min_gap_ms")?,
             host_backoff: r.ms("host_backoff_ms")?,
             host_backoff_max: r.ms("host_backoff_max_ms")?,
+            serial_port_hold_wait: r.ms("serial_port_hold_wait_ms")?,
             activity_ready: r.ms("activity_ready_ms")?,
             activity_standby: r.ms("activity_standby_ms")?,
             activity_wake: r.ms("activity_wake_ms")?,

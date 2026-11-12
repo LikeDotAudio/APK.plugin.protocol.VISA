@@ -52,6 +52,7 @@
 
 mod cache;
 mod finding;
+mod hold;
 mod idn;
 mod ladder;
 mod line;
@@ -65,6 +66,7 @@ mod usb;
 
 pub use cache::cached_settings_for_path;
 pub use finding::{SerialFinding, Status};
+pub use hold::{hold_port, PortHold};
 pub use idn::Idn;
 pub use line::{read_line_state, LineState};
 pub use line_settings::{Flow, LineSettings, FALLBACK_SETTINGS};

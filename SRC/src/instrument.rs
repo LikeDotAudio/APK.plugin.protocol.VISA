@@ -653,6 +653,11 @@ fn serial_exchange(path: &str, command: &str, want_reply: bool, io_timeout: Dura
     let settings = serial_hunter::cached_settings_for_path(path).ok_or_else(|| {
         format!("{path}: no declared or negotiated line settings — Refresh it (or declare APK_SERIAL_SETTINGS) first")
     })?;
+    // ONE HOLDER PER PORT in this process (ROAD-3712): the hunter's probe of
+    // this port waits for this exchange, and this exchange for it.
+    let _hold = serial_hunter::hold_port(path, vxi11::remaining(deadline)).ok_or_else(|| {
+        format!("{path}: this plugin is still on the port (a scan probe or an earlier exchange) — not opened beside it")
+    })?;
     let mut until = (Instant::now() + io_timeout).min(deadline);
     let asked = Instant::now();
     let port = serial_hunter::open_port(path, settings, vxi11::remaining(until).max(Duration::from_millis(1)));

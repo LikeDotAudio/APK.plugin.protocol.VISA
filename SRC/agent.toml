@@ -49,6 +49,7 @@ reads = [
     "host_min_gap_ms",
     "host_backoff_ms",
     "host_backoff_max_ms",
+    "serial_port_hold_wait_ms",
     "activity_ready_ms",
     "activity_standby_ms",
     "activity_wake_ms",

@@ -58,6 +58,23 @@ pub(super) fn probe_candidate(
     ladder_allowed: bool,
 ) -> SerialFinding {
     let resource = format!("ASRL{}::INSTR", candidate.path);
+    // THE PORT'S HOLD FIRST (ROAD-3712): wait for this plugin's own exchange
+    // on it to end, then ask it — never race the write daemon's open.
+    let wait = crate::settings::settings().serial_port_hold_wait;
+    let Some(_hold) = super::hold_port(&candidate.path, wait) else {
+        println!("   ⏳ [SERIAL] {} — still in use by this plugin after {} ms; not probed this pass", candidate.name, wait.as_millis());
+        return SerialFinding {
+            evidence: format!("not probed: this plugin's own exchange held the port past {} ms (serial_port_hold_wait_ms)", wait.as_millis()),
+            resource,
+            path: candidate.path.clone(),
+            usb: candidate.usb.clone(),
+            line: Default::default(),
+            settings: None,
+            idn: None,
+            status: Status::Denied,
+            rungs_tried: 0,
+        };
+    };
     let line = read_line_state(&candidate.path).unwrap_or_default();
 
     let cache_key = candidate.usb.as_ref().and_then(|u| u.cache_key());
