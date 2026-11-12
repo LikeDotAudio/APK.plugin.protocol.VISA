@@ -160,6 +160,23 @@ pub(crate) fn spawn_visa_heartbeat(
                 if crate::visa::doc_is_always_on(&doc) {
                     continue;
                 }
+                // A REAL ANSWER IS PROOF (ROAD-3743). A unit an open panel keeps
+                // busy never idles for a heartbeat probe, so its last probe ages
+                // out while it answers every two seconds. Its write daemon's last
+                // real answer is banked as its verification, once the stamp is half
+                // a window old — not on every tick — and before staleness is judged.
+                if let Some(age) = apkaudio_visa::activity::last_answer_age(resource) {
+                    let at = now.saturating_sub(age.as_secs());
+                    let last = device_doc::text(&doc, VERIFIED_AT).parse::<u64>().unwrap_or(0);
+                    if age.as_secs() < device_doc::VERIFIED_TTL_SECS
+                        && at > last
+                        && now.saturating_sub(last) >= device_doc::VERIFIED_TTL_SECS / 2
+                        && device_doc::text(&doc, "connected") == "1"
+                    {
+                        publish_patch(&client, prefix, &[(VERIFIED_AT, json!(at))]);
+                        continue;
+                    }
+                }
                 if let Some(fields) = device_doc::stale_fields(&doc, now) {
                     publish_patch(&client, prefix, &fields);
                     online_since.remove(prefix);

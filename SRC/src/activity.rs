@@ -135,6 +135,18 @@ fn due_wake_at(resource: &str, now: Instant, c: Clocks) -> bool {
     last.is_none_or(|t| now.saturating_duration_since(t) >= c.wake)
 }
 
+/// How long ago `resource` last gave a real answer (a transaction said
+/// [`Busy::answered`]), or `None` when it never has. A real answer is proof the
+/// unit is there, as itself — the trust window banks it (ROAD-3743: a meter kept
+/// busy by an open panel never idled for a heartbeat, went stale after 300 s
+/// while answering every two seconds, and the recorder wrote a NULL per value).
+pub fn last_answer_age(resource: &str) -> Option<std::time::Duration> {
+    let map = units().lock().unwrap();
+    map.get(&key(resource))
+        .and_then(|u| u.last_answer)
+        .map(|t| Instant::now().saturating_duration_since(t))
+}
+
 /// The heartbeat woke `resource` (asked it once): its wake clock restarts.
 pub fn woke(resource: &str) {
     units().lock().unwrap().entry(key(resource)).or_default().last_wake = Some(Instant::now());
@@ -180,6 +192,18 @@ mod tests {
         let u = map.get(&key(r)).unwrap();
         assert_eq!(state_of(u, t + Duration::from_secs(35), C), State::Ready);
         assert_eq!(state_of(u, t + Duration::from_secs(41), C), State::Standby);
+    }
+
+    #[test]
+    fn a_real_answer_has_an_age_and_a_failed_one_none() {
+        let r = "ASRL/dev/ttyAGE0::INSTR";
+        assert!(last_answer_age(r).is_none(), "never answered");
+        drop(busy(r));
+        assert!(last_answer_age(r).is_none(), "a failed transaction vouches for nothing");
+        let mut b = busy(r);
+        b.answered();
+        drop(b);
+        assert!(last_answer_age(r).is_some_and(|a| a.as_secs() < 2));
     }
 
     #[test]
