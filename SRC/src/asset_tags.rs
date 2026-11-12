@@ -90,7 +90,7 @@ impl AssetTags {
                 {
                     out.push((locator.trim().trim_start_matches("/dev/").to_string(), tag.trim().to_string()));
                 }
-                _ => eprintln!("   🛑 [VISA] asset_tags: cannot read `{entry}` — ignored"),
+                _ => apk_plugin_runner::elog!(error, "   🛑 [VISA] asset_tags: cannot read `{entry}` — ignored"),
             }
         }
         AssetTags(out)

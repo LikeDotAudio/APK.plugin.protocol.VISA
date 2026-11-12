@@ -148,7 +148,7 @@ impl Declarations {
                 confirmed_at: text_of(d, "confirmed_at"),
             };
             if decl.locator.is_empty() || (decl.model.is_none() && decl.tag.is_none()) {
-                eprintln!("   🛑 [VISA] {source}: declaration `{locator}` names neither a model nor a usable tag — ignored");
+                apk_plugin_runner::elog!(error, "   🛑 [VISA] {source}: declaration `{locator}` names neither a model nor a usable tag — ignored");
                 continue;
             }
             list.push(decl);
@@ -193,7 +193,7 @@ impl Declarations {
 fn compiled_in() -> Declarations {
     Declarations::parse(apkaudio_known_devices::DECLARED_JSON, "compiled-in")
         .unwrap_or_else(|e| {
-            eprintln!("   🛑 [VISA] the compiled-in declared.json does not read: {e}");
+            apk_plugin_runner::elog!(error, "   🛑 [VISA] the compiled-in declared.json does not read: {e}");
             Declarations { source: "compiled-in".into(), ..Default::default() }
         })
 }
@@ -247,7 +247,7 @@ pub fn current() -> Arc<Declarations> {
                 Err(e) => {
                     // config_invalid: said loudly, and the compiled-in copy is
                     // what is believed — never a half-read file.
-                    eprintln!("   🛑 [VISA] config_invalid — {e}; using the compiled-in declarations");
+                    apk_plugin_runner::elog!(error, "   🛑 [VISA] config_invalid — {e}; using the compiled-in declarations");
                     compiled_in()
                 }
             }

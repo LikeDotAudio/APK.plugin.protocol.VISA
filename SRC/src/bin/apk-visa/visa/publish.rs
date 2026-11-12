@@ -45,7 +45,7 @@ pub(crate) fn send_state(
             match off_the_worker(|| client.publish(topic.clone(), rumqttc::QoS::AtLeastOnce, retain, payload)) {
                 Ok(()) => true,
                 Err(e) => {
-                    eprintln!("   🛑 [VISA] {topic} not published — {e}");
+                    apk_plugin_runner::elog!(error, "   🛑 [VISA] {topic} not published — {e}");
                     false
                 }
             }

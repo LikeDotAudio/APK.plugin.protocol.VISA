@@ -33,7 +33,7 @@ pub fn pinned_settings(name: &str, usb: Option<&UsbIdentity>) -> Option<LineSett
 pub(super) fn pinned_from(spec: &str, name: &str, usb_serial: &str) -> Option<LineSettings> {
     let pins = apkaudio_contracts::serial_settings::SerialPins::parse(spec);
     for bad in &pins.rejected {
-        eprintln!("   🛑 [SERIAL] APK_SERIAL_SETTINGS: cannot read `{bad}` — ignored");
+        apk_plugin_runner::elog!(error, "   🛑 [SERIAL] APK_SERIAL_SETTINGS: cannot read `{bad}` — ignored");
     }
     pins.for_port(name, usb_serial)
 }

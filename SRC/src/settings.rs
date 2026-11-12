@@ -324,11 +324,11 @@ pub fn settings() -> &'static Settings {
         };
         match std::fs::read_to_string(&path) {
             Ok(text) => Settings::from_layers(CONFIG_INI, &text).unwrap_or_else(|e| {
-                eprintln!("🛑 [VISA] APK_PLUGIN_CONFIG={path}: {e}; using the compiled-in config.ini");
+                apk_plugin_runner::elog!(error, "🛑 [VISA] APK_PLUGIN_CONFIG={path}: {e}; using the compiled-in config.ini");
                 compiled()
             }),
             Err(e) => {
-                eprintln!("🛑 [VISA] APK_PLUGIN_CONFIG={path} did not read ({e}); using the compiled-in config.ini");
+                apk_plugin_runner::elog!(error, "🛑 [VISA] APK_PLUGIN_CONFIG={path} did not read ({e}); using the compiled-in config.ini");
                 compiled()
             }
         }

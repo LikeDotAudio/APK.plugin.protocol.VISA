@@ -62,7 +62,7 @@ pub(crate) fn scan_log(client: &rumqttc::Client, level: &str, message: impl AsRe
             // container log -- the one reader that can act on it -- and send
             // the line as `info`, which is what every consumer already falls
             // back to for a level it cannot tone.
-            eprintln!("   ⚠️  [VISA SCAN] {fault}");
+            apk_plugin_runner::elog!(warn, "   ⚠️  [VISA SCAN] {fault}");
             match apkaudio_contracts::scan_log_line::line("info", message, ts) {
                 Ok(line) => line,
                 Err(_) => return, // an empty message; there is nothing to narrate

@@ -66,7 +66,7 @@ pub fn triage_ports() -> Vec<SerialCandidate> {
     let entries = match fs::read_dir("/sys/class/tty") {
         Ok(e) => e,
         Err(e) => {
-            eprintln!("   🛑 [SERIAL] /sys/class/tty unreadable ({e}) — no serial discovery this pass");
+            apk_plugin_runner::elog!(error, "   🛑 [SERIAL] /sys/class/tty unreadable ({e}) — no serial discovery this pass");
             return candidates;
         }
     };
@@ -111,7 +111,8 @@ pub fn triage_ports() -> Vec<SerialCandidate> {
 
     if !unreachable.is_empty() {
         unreachable.sort();
-        eprintln!(
+        apk_plugin_runner::elog!(
+            error,
             "   🛑 [SERIAL] {} real port(s) have no device node here ({}) — in a container, \
              bind the host /dev and set APK_SERIAL_DEV_DIR, plus device_cgroup_rules for the tty majors",
             unreachable.len(),

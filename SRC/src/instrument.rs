@@ -324,7 +324,7 @@ fn write_bytes_untraced(resource: &str, command: &str, io_timeout: Duration, s: 
                 // row); its expiry page frees it, and the command is asked
                 // once more, on a fresh clock. A second failure is the answer.
                 Err(why) if why.suggests_stuck_lock() => {
-                    eprintln!("      🔓 [VISA] {host}: {why} — expiring the gateway's locks and asking once more");
+                    apk_plugin_runner::elog!(warn, "      🔓 [VISA] {host}: {why} — expiring the gateway's locks and asking once more");
                     crate::trace::step("expire_locks", || json!({"gateway": host, "after": why.to_string(),
                         "page": s.gateway_expire_page, "why": "a lock left by the last failure looks like this; the gateway's expiry page frees it and the command is asked once more"}));
                     expire_gateway_locks(&host, s);
@@ -538,7 +538,8 @@ fn socket_exchange_bytes(
         }
     }
     if in_grace {
-        eprintln!(
+        apk_plugin_runner::elog!(
+            warn,
             "      🐢 [VISA] {host}:{port}: {command:?} answered {} ms after it was asked — past its {} ms timeout, read in the grace",
             asked.elapsed().as_millis(),
             io_timeout.as_millis()
@@ -621,8 +622,8 @@ fn socket_device_clear(host: &str, control: u16, s: &Settings) -> bool {
         "why": "the query gave up: DCL on the model's LAN control connection empties the unit's output queue, so its late answer is not read by the next question"}));
     match &outcome {
         Ok(_) if ok => eprintln!("      🧽 [VISA] {host}:{control}: DCL on the control connection after a socket query gave up"),
-        Ok(said) => eprintln!("      ⚠️ [VISA] {host}:{control}: DCL sent, the unit said {said:?} rather than DCL"),
-        Err(e) => eprintln!("      ⚠️ [VISA] {host}:{control}: DCL on the control connection failed — {e}"),
+        Ok(said) => apk_plugin_runner::elog!(warn, "      ⚠️ [VISA] {host}:{control}: DCL sent, the unit said {said:?} rather than DCL"),
+        Err(e) => apk_plugin_runner::elog!(warn, "      ⚠️ [VISA] {host}:{control}: DCL on the control connection failed — {e}"),
     }
     ok
 }

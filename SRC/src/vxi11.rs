@@ -975,7 +975,7 @@ fn exchange_on_turn(x: &Exchange<'_>, s: &Settings, linked: &mut bool) -> Result
         trace::step("clear_owed", || json!({"why": "a query before this one gave up before its answer: the instrument is cleared first, so this read takes this answer"}));
         match channel.device_clear(link, x.io_timeout.min(s.destroy_timeout), s.destroy_timeout) {
             Ok(()) => forgive(&owing),
-            Err(why) => eprintln!("      ⚠️ [VISA] {}/{}: clear before writing failed ({why}) — a late answer may still be queued", x.host, x.device),
+            Err(why) => apk_plugin_runner::elog!(warn, "      ⚠️ [VISA] {}/{}: clear before writing failed ({why}) — a late answer may still be queued", x.host, x.device),
         }
     }
 
@@ -994,7 +994,7 @@ fn exchange_on_turn(x: &Exchange<'_>, s: &Settings, linked: &mut bool) -> Result
     // channel would queue behind it. Abort it on the abort channel first.
     let aborted = matches!(outcome, Err(Vxi11Error::TimedOut)) && channel.device_abort(link, s.destroy_timeout, s).is_ok();
     if matches!(outcome, Err(Vxi11Error::TimedOut)) && !aborted {
-        eprintln!("      ⚠️ [VISA] {}/{}: abort not heard — the link is dropped with its connection", x.host, x.device);
+        apk_plugin_runner::elog!(warn, "      ⚠️ [VISA] {}/{}: abort not heard — the link is dropped with its connection", x.host, x.device);
     }
     if outcome.is_err() && x.clear_on_failure {
         // A failed exchange leaves the instrument mid-sentence. Device clear

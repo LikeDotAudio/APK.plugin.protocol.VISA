@@ -59,7 +59,7 @@ pub fn list_resources_prioritized(active_resources: &[String]) -> Vec<String> {
             // A panicking source is reported and skipped. It used to be able to
             // take the whole enumeration down with it; three threads mean two
             // good sources still answer.
-            Err(_) => eprintln!("   🛑 [VISA] the {name} source panicked — continuing without it"),
+            Err(_) => apk_plugin_runner::elog!(error, "   🛑 [VISA] the {name} source panicked — continuing without it"),
         }
     }
 

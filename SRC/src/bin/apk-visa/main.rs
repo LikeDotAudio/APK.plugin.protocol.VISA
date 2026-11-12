@@ -73,7 +73,8 @@ fn library() -> PathBuf {
         None => (PathBuf::from(&apkaudio_visa::settings::settings().instruments_dir), "config.ini instruments_dir"),
     };
     if !dir.is_dir() {
-        eprintln!(
+        apk_plugin_runner::elog!(
+            error,
             "🛑 [VISA] instrument library {} ({from}) is not a directory — no .komand table or panel template will be found. \
              Set APK_INSTRUMENTS_DIR to the INSTRUMENTS checkout.",
             dir.display()
@@ -92,7 +93,7 @@ fn run_visa_agent(mqtt_host: &str, mqtt_port: u16) {
     let runtime = match tokio::runtime::Builder::new_multi_thread().enable_all().build() {
         Ok(runtime) => runtime,
         Err(why) => {
-            eprintln!("🛑 [VISA] no async runtime: {why}");
+            apk_plugin_runner::elog!(error, "🛑 [VISA] no async runtime: {why}");
             apk_plugin_runner::loopback::fatal(format!("no async runtime: {why}"));
             return;
         }
@@ -114,12 +115,12 @@ fn run_visa_agent(mqtt_host: &str, mqtt_port: u16) {
         let scan = visa_scan::spawn(library, mqtt_host.to_string(), mqtt_port, no_scan());
         match scan.await {
             Ok(()) => {
-                eprintln!("🛑 [VISA] the scan task ended — the agent is done");
+                apk_plugin_runner::elog!(error, "🛑 [VISA] the scan task ended — the agent is done");
                 apk_plugin_runner::loopback::fatal("the scan task ended");
             }
             Err(why) if why.is_panic() => std::panic::resume_unwind(why.into_panic()),
             Err(why) => {
-                eprintln!("🛑 [VISA] the scan task was cancelled: {why}");
+                apk_plugin_runner::elog!(error, "🛑 [VISA] the scan task was cancelled: {why}");
                 apk_plugin_runner::loopback::fatal(format!("the scan task was cancelled: {why}"));
             }
         }
@@ -144,7 +145,7 @@ fn close_links() {
     }
     let left = apkaudio_visa::vxi11::in_flight();
     if left > 0 {
-        eprintln!("🛑 [VISA] stop: {left} exchange(s) still open after {grace:?} — exiting anyway");
+        apk_plugin_runner::elog!(error, "🛑 [VISA] stop: {left} exchange(s) still open after {grace:?} — exiting anyway");
     } else {
         println!("🛑 [VISA] stop: every link closed — exiting");
     }

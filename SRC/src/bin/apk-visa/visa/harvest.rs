@@ -81,7 +81,7 @@ pub(crate) fn harvest_retained_documents(
     let mut subacks = 0;
     for notification in connection.iter() {
         if std::time::Instant::now() > ceiling {
-            eprintln!("   ⚠️ [VISA AGENT] retained harvest hit its ceiling before the marker returned — {} adopted", prefixes.len());
+            apk_plugin_runner::elog!(warn, "   ⚠️ [VISA AGENT] retained harvest hit its ceiling before the marker returned — {} adopted", prefixes.len());
             break;
         }
         if let Ok(rumqttc::Event::Incoming(rumqttc::Packet::SubAck(_))) = notification {

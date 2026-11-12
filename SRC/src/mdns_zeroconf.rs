@@ -93,7 +93,7 @@ pub fn discover_mdns_devices() -> Vec<String> {
     let mdns = match mdns_sd::ServiceDaemon::new() {
         Ok(d) => d,
         Err(e) => {
-            eprintln!("   ⚠️  [VISA mDNS] could not start service daemon: {e}");
+            apk_plugin_runner::elog!(warn, "   ⚠️  [VISA mDNS] could not start service daemon: {e}");
             return resources;
         }
     };

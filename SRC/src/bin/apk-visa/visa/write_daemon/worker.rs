@@ -191,7 +191,7 @@ fn is_hard_reset(payload: &str) -> bool {
 
 /// The 🚩 line, said for every flagged exchange.
 fn say_flag(resource: &str, command: &str, flag: &serde_json::Value) {
-    eprintln!("      🚩 [VISA RED FLAG] {} {} on {} — {} ms: {}", flag["kind"].as_str().unwrap_or("?"), command,
+    apk_plugin_runner::elog!(warn, "      🚩 [VISA RED FLAG] {} {} on {} — {} ms: {}", flag["kind"].as_str().unwrap_or("?"), command,
               resource, flag["elapsed_ms"], flag["why"].as_str().unwrap_or(""));
 }
 
@@ -262,12 +262,12 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
                         // a rebuild ended 30 exchanges on 44.44.44.222 at once
                         // and each unit got an "is not answering" ticket.
                         let said = format!("{why} — not the instrument: nothing asked or cleared, no red flag; ask again once the plugin is back");
-                        eprintln!("      🛑 [VISA MQTT] {} -> {}", resource_name, said);
+                        apk_plugin_runner::elog!(error, "      🛑 [VISA MQTT] {} -> {}", resource_name, said);
                         publish_reply_with(mqtt_client_worker, &topic_prefix, &resource_name, &payload,
                                            Err(&said), &[("stopped", true.into()), elapsed_ms]);
                         return;
                     }
-                    eprintln!("      ⚠️ [VISA MQTT] {} -> ERROR: {}", resource_name, why);
+                    apk_plugin_runner::elog!(error, "      ⚠️ [VISA MQTT] {} -> ERROR: {}", resource_name, why);
                     let in_row = {
                         let mut f = failures.lock().unwrap();
                         let n = f.entry(resource_name.clone()).or_insert(0);
@@ -309,7 +309,7 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
                     // is not answering.
                     if gateway.is_none() && d.queue.is_err() && !d.cleared && limit > 0 && in_row >= limit {
                         let dropped = hold(held, write_queue, &resource_name, std::time::Instant::now());
-                        eprintln!("      ⛔ [VISA MQTT] {} held — {} failures in a row, nothing answering; {} queued job(s) answered, not sent",
+                        apk_plugin_runner::elog!(error, "      ⛔ [VISA MQTT] {} held — {} failures in a row, nothing answering; {} queued job(s) answered, not sent",
                                   resource_name, in_row, dropped.len());
                         let why = held_why(held, &resource_name, std::time::Instant::now()).unwrap_or_default();
                         for (t, r, p) in dropped {

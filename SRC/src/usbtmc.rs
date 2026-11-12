@@ -178,7 +178,7 @@ pub fn exchange(resource: &str, command: &str, want_reply: bool, io_timeout: Dur
                 return Err(format!("{path}: {e}"));
             }
             drop(dev);
-            eprintln!("      🔌 [VISA] {resource}: still stalled after a clear — resetting its USB port");
+            apk_plugin_runner::elog!(warn, "      🔌 [VISA] {resource}: still stalled after a clear — resetting its USB port");
             port_reset(resource)?;
             (path, dev) = open()?;
             dev.write_all(message.as_bytes()).map_err(|e| format!("{path}: {e} (even after a USB reset)"))?;

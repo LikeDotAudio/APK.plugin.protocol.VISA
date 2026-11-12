@@ -494,7 +494,8 @@ pub fn hunt_for_devices() -> Vec<String> {
         .collect();
     roster_paths.extend(s.bench_roster.iter().cloned());
     if !roster_paths.iter().any(|p| std::path::Path::new(p).is_file()) {
-        eprintln!(
+        apk_plugin_runner::elog!(
+            warn,
             "⚠️  [VISA-RUST] no bench roster at any of {roster_paths:?} (cwd {:?}) — set APK_BENCH_ROSTER or config.ini bench_roster",
             std::env::current_dir().unwrap_or_default()
         );
