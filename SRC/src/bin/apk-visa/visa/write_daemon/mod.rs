@@ -5,6 +5,7 @@
 //! reads it and a worker thread talks to the instruments.
 
 mod diagnose;
+mod ear;
 mod envelope;
 mod queue;
 mod red_flag;

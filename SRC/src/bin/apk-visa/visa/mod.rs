@@ -16,6 +16,7 @@
 //! This file only declares them and re-exports what `visa_scan` uses.
 
 mod declared_registry;
+pub(crate) mod ear_proof;
 mod harvest;
 mod heartbeat;
 mod narration;

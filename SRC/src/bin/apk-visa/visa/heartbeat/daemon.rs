@@ -255,6 +255,12 @@ pub(crate) fn spawn_visa_heartbeat(
                     {
                         fields.push(("presence_topic", json!(link)));
                     }
+                    // Proven by ear this connect: it keeps saying so.
+                    crate::visa::ear_proof::overlay(&prefix, &mut fields);
+                } else {
+                    // Gone: the ear's word was for a connect that is over.
+                    crate::visa::ear_proof::forget(&prefix);
+                    fields.push(("ear_proven_at", serde_json::Value::Null));
                 }
                 publish_patch(&client, &prefix, &fields);
                 continue;

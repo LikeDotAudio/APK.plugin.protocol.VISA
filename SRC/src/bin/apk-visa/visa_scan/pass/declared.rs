@@ -138,6 +138,9 @@ pub(super) async fn publish_declared(
             if d.listen_only { " (listen-only — never probed)" } else { "" },
             if by_person.is_some() { " (declared.json)" } else { "" },
             if silent_talker { "has not answered *IDN? — declared, not verified" } else { presence.describe() }));
+        // A NEW CONNECT: whatever was asked or heard on the last one is over
+        // (the document above was put whole, without it).
+        crate::visa::ear_proof::forget(&topic_prefix);
         if !presence.is_present() {
             // Nothing to put in a known state: nobody is there to hear it.
             continue;
@@ -157,6 +160,15 @@ pub(super) async fn publish_declared(
         // tab, and would not run at all if nobody did. "Once connected" is
         // a fact about the instrument, and this is the moment it becomes
         // true.
+        //
+        // LISTEN-ONLY: PROVEN BY EAR (owner, 2026-11-12). Nothing it sends can
+        // prove it, but a person hears it click: once these are written
+        // without error, its document asks (`visa::ear_proof`).
+        if d.listen_only {
+            let question = extras.get(&d.model).and_then(|e| e.ear_check.clone())
+                .unwrap_or_else(|| apkaudio_visa::settings::settings().ear_check_question.clone());
+            crate::visa::ear_proof::expect(&topic_prefix, &d.on_connect, &question);
+        }
         for scpi in &d.on_connect {
             crate::visa::send_state(mqtt_client, format!("{topic_prefix}/Write"), false, scpi.as_bytes());
             scan_log(mqtt_client, "info",
@@ -225,6 +237,9 @@ pub(super) struct SheetExtras {
     pub(super) listen_only: bool,
     /// `declared.on_connect`, resolved to SCPI through the KOMAND table.
     pub(super) on_connect: Vec<String>,
+    /// `declared.ear_check`: the question a listen-only unit's document asks
+    /// once its on-connect commands are written; config.ini's when absent.
+    pub(super) ear_check: Option<String>,
 }
 
 /// Every declared sheet's `always_on`, `on_the_hour` and `on_the_hour_gap_ms`,
@@ -254,6 +269,8 @@ pub(super) fn sheet_extras(root: &Path) -> HashMap<String, SheetExtras> {
                     d.get("on_the_hour_gap_ms").and_then(|v| v.as_u64()).unwrap_or(0)),
                 listen_only: d.get("listen_only") == Some(&serde_json::Value::Bool(true)),
                 on_connect,
+                ear_check: d.get("ear_check").and_then(|v| v.as_str())
+                    .map(str::trim).filter(|q| !q.is_empty()).map(str::to_string),
             };
             Some((model, extras))
         })
@@ -282,6 +299,7 @@ mod sheet_extras_tests {
         assert_eq!(e.gap, std::time::Duration::from_millis(300));
         assert!(!e.listen_only, "the fixture sheet does not say listen-only");
         assert!(e.on_connect.is_empty());
+        assert_eq!(e.ear_check, None, "no question of its own: config.ini's is asked");
         let _ = std::fs::remove_dir_all(&root);
     }
 }

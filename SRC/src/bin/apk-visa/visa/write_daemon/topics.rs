@@ -20,7 +20,10 @@ pub(super) use apkaudio_visa::bus_topics::refresh as refresh_topic;
 ///
 /// The fifth is THE HOUR's retained document (`apkaudio_visa::the_hour`):
 /// `boom`/`reconnecting` hold every write and run the shut-down and reconnect.
-pub(super) fn subscriptions() -> [String; 5] {
+///
+/// The sixth is the person's answer to a listen-only unit's ear check
+/// (`visa::ear_proof`): `…/+/+/+/EarProof`, live only.
+pub(super) fn subscriptions() -> [String; 6] {
     [apkaudio_visa::bus_topics::write_wildcard(), rescan_topic(), clear_topic(), refresh_topic(),
-     apkaudio_visa::the_hour::TOPIC.to_string()]
+     apkaudio_visa::the_hour::TOPIC.to_string(), crate::visa::ear_proof::wildcard()]
 }

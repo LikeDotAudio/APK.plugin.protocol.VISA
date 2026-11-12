@@ -332,6 +332,13 @@ fn execute(job: super::queue::WriteJob, mqtt_client_worker: &rumqttc::Client,
             };
             failures.lock().unwrap().remove(&resource_name);
             held.lock().unwrap().remove(&resource_name);
+            // A listen-only unit's on-connect command, written without error:
+            // its document asks whether anyone heard it (`visa::ear_proof`).
+            if let Some(ask) = crate::visa::ear_proof::written(&topic_prefix, &command,
+                                                               apkaudio_bench::device_doc::now_secs()) {
+                println!("   🔊 [VISA MQTT] {resource_name}: {command} written — asking whether anyone heard it");
+                publish_patch(mqtt_client_worker, &topic_prefix, &ask);
+            }
             let mut fields = vec![elapsed_ms];
             if let Some(flag) = red_flag::assess(&command, elapsed, None, settings()) {
                 say_flag(&resource_name, &command, &flag);

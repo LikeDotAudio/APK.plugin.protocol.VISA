@@ -105,4 +105,5 @@ reads = [
     "slow_bulk_command_ms",
     "clear_command",
     "asset_tags",
+    "ear_check_question",
 ]

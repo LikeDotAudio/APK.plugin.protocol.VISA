@@ -177,6 +177,12 @@ pub struct Settings {
     /// `locator=TAG; …` — the asset tags of instruments with no serial of
     /// their own. Read through `asset_tags::declared` (APK_ASSET_TAGS wins).
     pub asset_tags: String,
+
+    // ── listen-only units, proven by ear ────────────────────────────────
+    /// What a listen-only unit's document asks once its on-connect command is
+    /// written (`visa::ear_proof`), unless its sheet says `declared.ear_check`.
+    /// Empty = nothing asked.
+    pub ear_check_question: String,
 }
 
 impl Settings {
@@ -263,6 +269,7 @@ impl Settings {
             slow_command: r.ms("slow_command_ms")?,
             slow_bulk_command: r.ms("slow_bulk_command_ms")?,
             asset_tags: r.text("asset_tags")?,
+            ear_check_question: r.text("ear_check_question")?,
         })
     }
 

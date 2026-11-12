@@ -119,6 +119,18 @@ pub(super) fn spawn(
                     continue;
                 }
 
+                // THE PERSON'S EAR (`visa::ear_proof`): Yes / No for a
+                // listen-only unit's on-connect clicks. On its own thread —
+                // this one drains the client's queue.
+                if let Some(topic_prefix) = topic.strip_suffix(&format!("/{}", crate::visa::ear_proof::LEAF)) {
+                    if !payload.is_empty() {
+                        let (client, prefix, bytes, retain) =
+                            (mqtt_client_sub.clone(), topic_prefix.to_string(), publish.payload.to_vec(), publish.retain);
+                        std::thread::spawn(move || super::ear::take_answer(&client, &prefix, &bytes, retain));
+                    }
+                    continue;
+                }
+
                 if payload.is_empty() { continue; }
 
                 if let Some(topic_prefix) = topic.strip_suffix("/Write") {
