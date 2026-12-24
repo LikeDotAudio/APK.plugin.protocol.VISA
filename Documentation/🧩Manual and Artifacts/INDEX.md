@@ -8,6 +8,7 @@ How to use it and how it is built.
 | Page | What |
 |---|---|
 | [ARCHITECTURE.md](ARCHITECTURE.md) | Architecture — PLUGIN.VISA |
+| [INTERFACES.md](INTERFACES.md) | APK.plugin.protocol.VISA — interfaces and deployment |
 | [RECOVERY.md](RECOVERY.md) | Recovery — one hung unit behind a shared GPIB gateway |
 | [SMOKE.md](SMOKE.md) | Smoke test — PLUGIN.VISA |
 <!-- /wiki:index -->
