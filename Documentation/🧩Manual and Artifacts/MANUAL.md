@@ -5,7 +5,7 @@
 
 ## Before you start
 - A broker must run. It must be loopback only, or it must require a login.
-- The plugin image from the Discovery Engine must be built.
+- You must build the plugin image from the Discovery Engine.
 - The instrument sheets in `PODS/POD.THICK/INSTRUMENTS/_komand` must be present.
 - Set `sweep_subnets` and `candidates` in `SRC/config.ini` to the networks of your bench.
 
@@ -61,6 +61,6 @@ The picture lists the contents of the two templates. It is not the rendered pane
 | A serial instrument is shown as `Serial_Port` | It did not answer | Check the cable and the line settings |
 
 ## Limits
-- The serial settings are pinned or negotiated. The default pin is `9600 7E2` for every port.
+- The plugin pins or negotiates the serial settings. The default pin is `9600 7E2` for every port.
 - The scan runs once at start and on request, unless you set `APKAUDIO_VISA_SCAN_INTERVAL_SECS`.
 - There is no authorisation for each topic. The broker is the only protection.
