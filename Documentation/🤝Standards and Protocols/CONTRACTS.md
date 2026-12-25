@@ -74,3 +74,13 @@ VXI-11 (ONC RPC, portmapper), raw SCPI sockets, SCPI and IEEE 488.2 common comma
 | `$XDG_CACHE_HOME/apkaudio/serial_ladder.json` (else `$HOME/.cache/…`, else `/tmp/.cache/…`) | file, read and written | the last line settings that worked, one for each USB adapter; pinned settings outrank it | `SRC/src/serial_hunter/cache.rs:16-58` |
 | Input files | file, read | `instruments_dir`, `bench_roster`, `known_devices`, `declarations`, `gateway_lists`: search paths in `config.ini` | `SRC/config.ini`, `SRC/src/settings.rs:252-254` |
 | E5810 gateway web pages (TCP `gateway_http_port` 80) | HTTP client | `gateway_find_page` walks the bus; `gateway_expire_page` frees a stale lock | `SRC/src/scanner.rs:136-205`, `SRC/src/instrument.rs:715` |
+
+## Names in the source that are not contracts
+
+The source holds these names. Each one is not a contract, for the reason given.
+
+| Name | File and line | Why |
+|---|---|---|
+| `APK.audio/System/Protocols/visa/Device/DMM/34401A/DevttyUSB2` | `SRC/src/bin/apk-visa/visa_scan/pass/serial.rs:76` | test value in unit test code: instance of pattern `APK.audio/System/Protocols/<protocol>/Device/<device path>` |
+| `APK.audio/System/Protocols/visa/Harvest/12-34` | `SRC/src/bus_topics.rs:100` | test value in unit test code: instance of pattern `APK.audio/System/Protocols/visa/Harvest/{nonce}` |
+| `APK.audio/System/Protocols/visa/Device/Power_Supply/E3631A/Dev730-4` | `SRC/src/bus_topics.rs:108` | test value in unit test code: instance of pattern `APK.audio/System/Protocols/<protocol>/Device/<device path>` |
