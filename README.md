@@ -18,6 +18,8 @@ VISA — instrument discovery and SCPI, in Rust: a native VXI-11 client, raw SCP
 
 Was `APK:BareMetal/PLUGINS/PLUGIN:protocol:VISA`. Publishing to its Write topics executes SCPI on real hardware, which is why every broker port on this bench is loopback unless it is authenticated.
 
+**Documents**: [Manual](Documentation/%F0%9F%A7%A9Manual%20and%20Artifacts/MANUAL.md) · [Contracts](Documentation/%F0%9F%A4%9DStandards%20and%20Protocols/CONTRACTS.md) · [Character](Documentation/%F0%9F%8F%9BPhilosophy/CHARACTER.md) · [Ideas](Documentation/%F0%9F%92%A1Notes%20and%20Ideas/DEVELOPMENT-IDEAS.md)
+
 ## Run, build, test
 
 ```bash
@@ -44,13 +46,13 @@ cargo run -p apkaudio-visa --example serial_probe            # one serial hunt b
   scan starts); the runner exits non-zero and Docker restarts it.
 - **SIGTERM closes links before it exits.** New exchanges are refused, in-flight ones go straight to
   `destroy_link`, and the process waits up to `shutdown_grace_ms` — because a VXI-11 link abandoned mid-exchange
-  stays open on an E5810 for 7200 s (`stop_on_sigterm`, `SRC/src/vxi11.rs`).
+  stays open on an E5810 for 7200 s (`close_links`, `SRC/src/bin/apk-visa/main.rs`).
 - **A failed Write asks the instrument why.** The error queue is drained with `error_query` (up to
   `error_drain_max`) and what it holds rides on `/Reply` as the reason; after `failures_before_clear` failures in
   a row on one instrument, `clear_command` (`*CLS`) is sent (`visa/write_daemon/diagnose.rs`).
 - Every instrument is re-verified by the heartbeat; one that stops answering as itself loses its presence claim
   (`visa/heartbeat`, `visa/sighting.rs`).
-- The scan loop runs as a spawned task the agent watches beside SIGTERM: a scan task that returns or panics ends
+- The scan loop runs as a spawned task the agent watches: a scan task that returns or panics ends
   the agent, and the runner exits so the container restarts. The loop calls `apk_plugin_runner::tick()` at every
   pass stage and every 15 s between passes, so a pass wedged past `APK_PLUGIN_STALL_SECS` (120 s) is an exit too.
 

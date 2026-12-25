@@ -15,11 +15,11 @@
 apk-visa (SRC/src/bin/apk-visa/main.rs)
   apk_plugin_runner::serve(token "visa", config.ini, self_test_json)
     run_visa_agent: settings() (fail fast) → tokio runtime
-      select { scan task, stop_on_sigterm }  (scan task ends → agent returns/panics → runner exits)
+      await scan task  (scan task ends → agent returns/panics → runner exits); at_stop → close_links
       visa_scan::spawn(library, broker, no_scan) → JoinHandle
         boot/   client (MQTT), services (heartbeat, write daemon, triggers), adopt (retained tree)
         agent   loop: pass::run_pass (tick per stage) → wait (interval or Rescan, tick every 15 s)
-      stop_on_sigterm: request_stop → wait in_flight → exit
+      close_links: request_stop → wait in_flight (the runner then exits)
 pass::run_pass (visa_scan/pass/mod.rs:59)
   known      where instruments were last time (retained topics)
   warm       re-probe those first; gateway listings
@@ -46,6 +46,5 @@ visa/heartbeat:    pacing → probe → verdict → sighting (presence)
 | `src/self_test.rs` | the runner's self test |
 | `src/bin/apk-visa/` | the agent (scan, heartbeat, write daemon, triggers) |
 | `src/pyvisa_wrapper.rs` | the error-queue reader the self test asks (the PyO3 sessions, `mqtt/`, `connect.rs`, `resource_manager.rs` … were retired with the `python` feature, 2026-10-30) |
-| `src/bus_topics.rs` | every topic `apk-visa` names, on `apkaudio_contracts::topics` |
 | `visa_scan/pass/identified.rs` `consumer_contract` | the test that pins the topic shape and document keys the orchestrator's panel builder reads |
 | `gui/` | `manifest.json` and panels for the two families this crate emits: `Serial_Port`, `Unknown_Instrument` |
