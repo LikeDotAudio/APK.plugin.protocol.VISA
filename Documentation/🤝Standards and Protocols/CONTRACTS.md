@@ -64,3 +64,13 @@ VXI-11 (ONC RPC, portmapper), raw SCPI sockets, SCPI and IEEE 488.2 common comma
 
 ## Shared contracts
 `apkaudio-contracts` and `apk-plugin-runner` from APK.plugin.SDK; `apkaudio-known-devices` from APK.plugin.instruments.VISA (`SRC/Cargo.toml`). The presence window is `presence_inactive_after_s = 300`.
+
+## Additions: boot harvest, cache file, input files, gateway pages
+
+| Contract | Direction | Detail | Kept at |
+|---|---|---|---|
+| `APK.audio/System/Protocols/visa/Harvest/{nonce}` | publish and subscribe, not retained | payload `1`. Sent after the two SUBACKs; when it comes back, all retained documents have arrived | `SRC/src/bus_topics.rs:79`, `SRC/src/bin/apk-visa/visa/harvest.rs:68-95` |
+| `Device/#` | subscribe (boot) | only retained, non-empty device documents are adopted | `SRC/src/bin/apk-visa/visa/harvest.rs:70-105` |
+| `$XDG_CACHE_HOME/apkaudio/serial_ladder.json` (else `$HOME/.cache/…`, else `/tmp/.cache/…`) | file, read and written | the last line settings that worked, one for each USB adapter; pinned settings outrank it | `SRC/src/serial_hunter/cache.rs:16-58` |
+| Input files | file, read | `instruments_dir`, `bench_roster`, `known_devices`, `declarations`, `gateway_lists`: search paths in `config.ini` | `SRC/config.ini`, `SRC/src/settings.rs:252-254` |
+| E5810 gateway web pages (TCP `gateway_http_port` 80) | HTTP client | `gateway_find_page` walks the bus; `gateway_expire_page` frees a stale lock | `SRC/src/scanner.rs:136-205`, `SRC/src/instrument.rs:715` |
