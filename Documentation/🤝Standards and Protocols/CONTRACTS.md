@@ -8,7 +8,7 @@ Token `visa`. Root `APK.audio/System/Protocols/visa`. Every topic is built by th
 | `Device/<Type>/<Model>/Dev<id>` (one document per instrument) | yes | `SRC/src/bin/apk-visa/visa_scan/pass/attribute.rs:85` |
 | `.../Read` text answer | yes | `SRC/src/bin/apk-visa/visa/write_daemon/worker.rs:368` |
 | `.../Read` binary block | no | `SRC/src/bin/apk-visa/visa/write_daemon/worker.rs:371` |
-| `.../Reply` | see code | `SRC/src/bin/apk-visa/visa/write_daemon/reply.rs:14` |
+| `.../Reply` | no | `SRC/src/bin/apk-visa/visa/write_daemon/reply.rs:14` |
 | `.../Write` cleared with an empty payload after a query | yes | `SRC/src/bin/apk-visa/visa/write_daemon/worker.rs:389` |
 | `.../Trace/<id>` | only for a traced write | `SRC/src/bin/apk-visa/visa/write_daemon/envelope.rs:65` |
 | `Scan/State`, `Scan/Log` | State yes | `SRC/src/bus_topics.rs` |
